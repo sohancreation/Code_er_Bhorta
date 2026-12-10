@@ -42,9 +42,15 @@ export interface DrainOutcome {
   nextGapDeadlineMs: number | null;
 }
 
+export interface PrecheckInfo {
+  result: StoredResult | null;
+  session: SessionMeta | null;
+}
+
 export interface SessionStore {
   ruleCache: RuleCacheAdapter;
   getResult(sessionId: string, seq: number): Promise<StoredResult | null>;
+  getPrecheck(sessionId: string, seq: number): Promise<PrecheckInfo>;
   getSessionMeta(sessionId: string): Promise<SessionMeta | null>;
   createSession(
     sessionId: string,
@@ -140,7 +146,9 @@ function runDrainLogic(
     }
 
     const missingSince = state.missing_since_ms[String(nextSeq)] ?? nowMs;
-    const deadline = missingSince + state.config.gap_timeout_ms;
+    // Allow a small cold-start grace cushion (capped at 350ms, well inside 8s HTTP timeout & 4s late-copy gap)
+    const graceMs = Math.min(350, Math.floor(state.config.gap_timeout_ms * 0.25));
+    const deadline = missingSince + state.config.gap_timeout_ms + graceMs;
     if (nowMs >= deadline) {
       // Gap timeout expired -> give up on nextSeq (it stays absent from event_results -> late copy gets 409 STALE_SEQ)
       delete state.missing_since_ms[String(nextSeq)];
@@ -217,6 +225,55 @@ export class PostgresSessionStore implements SessionStore {
       [sessionId, seq],
     );
     return rows[0] ?? null;
+  }
+
+  async getPrecheck(sessionId: string, seq: number): Promise<PrecheckInfo> {
+    const { rows } = await this.pool.query<{
+      s_id: string | null;
+      next_seq: number | null;
+      account_ids: string[] | null;
+      gap_timeout_ms: number | null;
+      r_seq: number | null;
+      payload_canonical: string | null;
+      http_status: number | null;
+      response_json: DecideResponse | ErrorResponse | null;
+    }>(
+      `SELECT
+         s.session_id AS s_id,
+         s.next_seq AS next_seq,
+         s.state_json->'config'->'account_ids' AS account_ids,
+         (s.state_json->'config'->>'gap_timeout_ms')::int AS gap_timeout_ms,
+         r.seq AS r_seq,
+         r.payload_canonical AS payload_canonical,
+         r.http_status AS http_status,
+         r.response_json AS response_json
+       FROM (SELECT $1::text AS sid, $2::int AS qseq) p
+       LEFT JOIN sessions s ON s.session_id = p.sid
+       LEFT JOIN event_results r ON r.session_id = p.sid AND r.seq = p.qseq`,
+      [sessionId, seq],
+    );
+    const row = rows[0];
+    return {
+      session:
+        row && row.s_id !== null
+          ? {
+              session_id: row.s_id,
+              next_seq: row.next_seq!,
+              account_ids: row.account_ids ?? [],
+              gap_timeout_ms: row.gap_timeout_ms ?? 1500,
+            }
+          : null,
+      result:
+        row && row.r_seq !== null
+          ? {
+              session_id: sessionId,
+              seq: row.r_seq,
+              payload_canonical: row.payload_canonical!,
+              http_status: row.http_status!,
+              response_json: row.response_json!,
+            }
+          : null,
+    };
   }
 
   async getSessionMeta(sessionId: string): Promise<SessionMeta | null> {
@@ -482,6 +539,13 @@ export class InMemorySessionStore implements SessionStore {
 
   async getResult(sessionId: string, seq: number): Promise<StoredResult | null> {
     return this.results.get(sessionId)?.get(seq) ?? null;
+  }
+
+  async getPrecheck(sessionId: string, seq: number): Promise<PrecheckInfo> {
+    return {
+      result: await this.getResult(sessionId, seq),
+      session: await this.getSessionMeta(sessionId),
+    };
   }
 
   async getSessionMeta(sessionId: string): Promise<SessionMeta | null> {

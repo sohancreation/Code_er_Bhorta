@@ -1,6 +1,3 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { GoogleGenAI } from "@google/genai";
-import OpenAI from "openai";
 import { sha256Hex } from "./canonical.js";
 import { VALID_DECISIONS, VALID_OPERATORS, VALID_RULE_REASONS } from "./keywords.js";
 import type {
@@ -412,6 +409,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 }
 
 async function callOpenAI(ruleText: string, model: string, timeoutMs: number): Promise<string> {
+  const { default: OpenAI } = await import("openai");
   const client = new OpenAI();
   const completion = await withTimeout(
     client.chat.completions.create({
@@ -430,6 +428,7 @@ async function callOpenAI(ruleText: string, model: string, timeoutMs: number): P
 }
 
 async function callAnthropic(ruleText: string, model: string, timeoutMs: number): Promise<string> {
+  const { default: Anthropic } = await import("@anthropic-ai/sdk");
   const client = new Anthropic();
   const msg = await withTimeout(
     client.messages.create({
@@ -447,6 +446,7 @@ async function callAnthropic(ruleText: string, model: string, timeoutMs: number)
 }
 
 async function callGemini(ruleText: string, model: string, timeoutMs: number): Promise<string> {
+  const { GoogleGenAI } = await import("@google/genai");
   const ai = new GoogleGenAI({});
   const res = await withTimeout(
     ai.models.generateContent({
@@ -456,6 +456,7 @@ async function callGemini(ruleText: string, model: string, timeoutMs: number): P
         systemInstruction: RULE_COMPILER_SYSTEM_PROMPT,
         temperature: 0,
         responseMimeType: "application/json",
+        thinkingConfig: { thinkingBudget: 0 },
       },
     }),
     timeoutMs,
@@ -473,11 +474,6 @@ interface ProviderAttempt {
 function getProviderAttempts(): ProviderAttempt[] {
   const attempts: ProviderAttempt[] = [
     {
-      label: "gemini:gemini-3.8-flash",
-      available: () => Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_GEMINI_BASE_URL),
-      run: (text, ms) => callGemini(text, "gemini-3.8-flash", ms),
-    },
-    {
       label: "openai:gpt-5.4-mini",
       available: () => Boolean(process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL),
       run: (text, ms) => callOpenAI(text, "gpt-5.4-mini", ms),
@@ -491,6 +487,11 @@ function getProviderAttempts(): ProviderAttempt[] {
       label: "openai:gpt-4.1-mini",
       available: () => Boolean(process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL),
       run: (text, ms) => callOpenAI(text, "gpt-4.1-mini", ms),
+    },
+    {
+      label: "gemini:gemini-3.8-flash",
+      available: () => Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_GEMINI_BASE_URL),
+      run: (text, ms) => callGemini(text, "gemini-3.8-flash", ms),
     },
   ];
   return attempts.filter((a) => a.available());

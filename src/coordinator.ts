@@ -93,17 +93,16 @@ export async function handleDecide(
     );
   }
 
-  // 2. Fast idempotency check (already processed)
-  const alreadyProcessed = await store.getResult(sessionId, seq);
-  if (alreadyProcessed) {
-    if (alreadyProcessed.payload_canonical !== payloadCanonical) {
+  // 2 & 3. Combined fast idempotency + session existence + account validation (single DB round trip!)
+  const precheck = await store.getPrecheck(sessionId, seq);
+  if (precheck.result) {
+    if (precheck.result.payload_canonical !== payloadCanonical) {
       return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
     }
-    return { status: alreadyProcessed.http_status, body: alreadyProcessed.response_json };
+    return { status: precheck.result.http_status, body: precheck.result.response_json };
   }
 
-  // 3. Session existence & account validation (400 errors change no state and do not take seq's turn)
-  const meta = await store.getSessionMeta(sessionId);
+  const meta = precheck.session;
   if (!meta) {
     return { status: 400, body: { error: "UNKNOWN_SESSION" } };
   }
