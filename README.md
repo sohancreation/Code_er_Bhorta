@@ -34,19 +34,18 @@ This service implements **Night Watch**, Byte City Bank's real-time fraud decisi
    - Enforces strict JSON operator typing (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any` with Unicode NFC + lower-casing for Bangla/Banglish/English, `is_missing`), priority & code-point `id` ordering, `stop` short-circuiting, and complete reporting of all enabled rules' built-in facts and features in `response.facts`.
    - Implements the full 7-step Bank Mechanics pipeline: incoming credits (even into frozen accounts), freeze gate, insufficient-funds check, rule evaluation, Dhaka-hour analyst hold capacity (`HOLD_CAPACITY_EXCEEDED`), permanent freeze actions, immediate/held `INTERNAL` transfer credits, and `ANALYST_VERDICT` hold resolution + `counterparty.confirmed_fraud` propagation.
 
-4. **Concurrency, Out-of-Order & Idempotency Coordinator ([src/store.ts](src/store.ts), [src/coordinator.ts](src/coordinator.ts))**
-   - Uses **Netlify Database (PostgreSQL)** with per-session transactional advisory locks (`pg_advisory_xact_lock(hashtext(session_id))`) and a **cooperative inbox draining** pattern:
-     - Concurrent rush-hour events (30+ simultaneous requests) insert lock-free into `event_inbox`, and a single lock holder drains all contiguous ready `seq`s in memory in one ACID transaction.
-     - Out-of-order events wait up to `config.gap_timeout_ms` using PostgreSQL's unified `clock_timestamp()` (eliminating cross-container clock skew). Missing slots time out cleanly, and late copies receive `409 STALE_SEQ`.
-     - Every processed `seq` is stored with its canonical JSON payload in `event_results` for exact idempotent replay (including after `RULES_UPDATE` or `422 COMPILATION_FAILED`) and `409 PAYLOAD_MISMATCH` detection.
-   - Complete session isolation per `session_id` allows multiple nights to run concurrently with zero cross-contamination.
+4. **Hybrid Edge + Serverless Concurrency, Out-of-Order & Idempotency Coordinator ([netlify/edge-functions/decide.ts](netlify/edge-functions/decide.ts), [netlify/functions/decide.mts](netlify/functions/decide.mts), [src/store.ts](src/store.ts), [src/coordinator.ts](src/coordinator.ts))**
+   - **Hybrid Edge + Node 24 routing:** `POST /decide` is served at the network edge by a Deno-based **Netlify Edge Function** (0 ms cold start, high simultaneous concurrency for 30+ request rush hours). Only `SESSION_START` and `RULES_UPDATE` events (which invoke AI Gateway SDKs to compile spoken rules) pass through `context.next()` to the Node 24 **Netlify Function**. Both runtimes share the same ACID PostgreSQL database.
+   - **Cooperative inbox draining in PostgreSQL:** Uses per-session transactional advisory locks (`pg_advisory_xact_lock(hashtext(session_id))`) and lock-free `event_inbox` insertion so only the active `next_seq` waiter drains all contiguous queued events in one ACID transaction.
+   - **Progress-based gap timeout & compile guard:** Out-of-order events wait up to `config.gap_timeout_ms` using PostgreSQL's unified `clock_timestamp()` (zero cross-container clock skew). Actively compiling `RULES_UPDATE` events register in `event_inbox` before LLM invocation so they are never skipped prematurely; truly missing slots expire cleanly and late copies receive `409 STALE_SEQ`.
+   - **Exact idempotency & isolation:** Every processed `seq` is stored with its canonical JSON payload in `event_results` for exact idempotent replay (including after `RULES_UPDATE` or `422 COMPILATION_FAILED`) and `409 PAYLOAD_MISMATCH` detection. All state is strictly isolated per `session_id`.
 
 ---
 
 ## Tech Stack
 
 - **Runtime & Language:** Node.js 24, TypeScript (strict ESM)
-- **Compute:** Netlify Functions (`.mts`, esbuild bundler)
+- **Compute:** Hybrid Netlify Edge Functions (Deno) + Netlify Functions (Node.js 24, esbuild bundler)
 - **Database:** Netlify Database (managed PostgreSQL via `@netlify/database` + SQL migrations in `netlify/database/migrations/`)
 - **AI Inference:** Netlify AI Gateway (OpenAI, Anthropic, Google Gemini official SDKs)
 - **Testing:** Vitest, `tsx`
@@ -75,6 +74,8 @@ npm test
 ```bash
 npx tsx scripts/verify_live.ts https://code-er-bhorta-nightwatch.netlify.app
 npx tsx scripts/benchmark_compiler.ts https://code-er-bhorta-nightwatch.netlify.app
+npx tsx scripts/benchmark_all_keywords.ts https://code-er-bhorta-nightwatch.netlify.app
+npx tsx scripts/stress_multinight.ts https://code-er-bhorta-nightwatch.netlify.app
 ```
 
 ---

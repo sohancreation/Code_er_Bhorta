@@ -99,35 +99,46 @@ export async function handleDecide(
     );
   }
 
-  // 2 & 3. Combined fast idempotency + session existence + account validation (1 SQL query!)
-  const precheck = await store.getPrecheck(sessionId, seq);
-  if (precheck.result) {
-    if (precheck.result.payload_canonical !== payloadCanonical) {
+  // 2–5. SINGLE HTTP CTE: idempotency + session check + account check + stale check + inbox enqueue!
+  const checkAccount = MONEY_TYPES.has(event.type);
+  const accountId = checkAccount ? (event.account_id as string) : null;
+  const internalCpId =
+    event.type === "TRANSFER" && event.rail === "INTERNAL"
+      ? ((event.counterparty as { account_id: string }).account_id ?? null)
+      : null;
+
+  const arrivedAtMs = Date.now();
+  const pre = await store.precheckAndEnqueue(
+    {
+      session_id: sessionId,
+      seq,
+      payload_canonical: payloadCanonical,
+      event_json: event,
+      compiled_rules_json: null,
+      compile_failed: false,
+      arrived_at_ms: arrivedAtMs,
+    },
+    checkAccount,
+    accountId,
+    internalCpId,
+  );
+
+  if (pre.existingResult) {
+    if (pre.existingResult.payload_canonical !== payloadCanonical) {
       return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
     }
-    return { status: precheck.result.http_status, body: precheck.result.response_json };
+    return { status: pre.existingResult.http_status, body: pre.existingResult.response_json };
   }
 
-  const meta = precheck.session;
-  if (!meta) {
+  if (!pre.sessionExists) {
     return { status: 400, body: { error: "UNKNOWN_SESSION" } };
   }
 
-  if (MONEY_TYPES.has(event.type)) {
-    const accountId = event.account_id as string;
-    if (!meta.account_ids.includes(accountId)) {
-      return { status: 400, body: { error: "UNKNOWN_ACCOUNT" } };
-    }
-    if (event.type === "TRANSFER" && event.rail === "INTERNAL") {
-      const cp = event.counterparty as { account_id: string };
-      if (!meta.account_ids.includes(cp.account_id)) {
-        return { status: 400, body: { error: "UNKNOWN_ACCOUNT" } };
-      }
-    }
+  if (!pre.accountOk) {
+    return { status: 400, body: { error: "UNKNOWN_ACCOUNT" } };
   }
 
-  // 4. Fast stale seq check (skipped/given-up event arriving late)
-  if (seq < meta.next_seq) {
+  if (pre.nextSeq !== null && seq < pre.nextSeq) {
     const doubleCheck = await store.getResult(sessionId, seq);
     if (doubleCheck) {
       if (doubleCheck.payload_canonical !== payloadCanonical) {
@@ -138,19 +149,7 @@ export async function handleDecide(
     return { status: 409, body: { error: "STALE_SEQ" } };
   }
 
-  // 5. Enqueue into inbox FIRST (lock-free insert; for RULES_UPDATE, registering before LLM
-  //    prevents higher-seq events from falsely timing out this seq while compiling!)
-  const arrivedAtMs = Date.now();
-  const enq = await store.enqueueInbox({
-    session_id: sessionId,
-    seq,
-    payload_canonical: payloadCanonical,
-    event_json: event,
-    compiled_rules_json: null,
-    compile_failed: false,
-    arrived_at_ms: arrivedAtMs,
-  });
-  if (enq.conflictPayloadMismatch) {
+  if (pre.conflictPayloadMismatch) {
     return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
   }
 
@@ -174,17 +173,16 @@ export async function handleDecide(
     await store.updateInboxCompilation(sessionId, seq, compiledRuleset, compileFailed);
   }
 
-  // 7. Zero-contention cooperative drain & gentle poll loop!
+  // 7. Zero-contention cooperative drain & instant-wakeup wait loop!
   //    ONLY call tryDrainSession immediately if seq === next_seq (it's our turn!),
   //    OR once gap_timeout_ms (+ grace) has elapsed without progress.
-  //    Higher-seq waiters in a 30-request rush hour do NOT hammer Postgres locks!
-  let lastObservedNextSeq = meta.next_seq;
+  let lastObservedNextSeq = pre.nextSeq ?? 1;
   let lastProgressAtMs = Date.now();
-  const gapGraceMs = Math.min(400, Math.floor(meta.gap_timeout_ms * 0.3));
-  const localGapThresholdMs = meta.gap_timeout_ms + gapGraceMs;
+  const gapGraceMs = Math.min(400, Math.floor(pre.gapTimeoutMs * 0.3));
+  const localGapThresholdMs = pre.gapTimeoutMs + gapGraceMs;
 
-  let shouldAttemptDrain = seq === meta.next_seq;
-  let useBlockingLock = seq === meta.next_seq;
+  let shouldAttemptDrain = seq === lastObservedNextSeq;
+  let useBlockingLock = seq === lastObservedNextSeq;
 
   while (Date.now() - startMs < maxWaitMs) {
     const now = Date.now();
@@ -214,17 +212,27 @@ export async function handleDecide(
       useBlockingLock = false;
     }
 
-    // Gentle jittered sleep (prevents thundering herd on Postgres under 30-request rush hours)
+    // Wait on 0ms in-isolate wakeup bus (falls back to gentle HTTP poll across isolates!)
     const remainingBudget = maxWaitMs - (Date.now() - startMs);
     if (remainingBudget <= 0) break;
 
     const untilGap = localGapThresholdMs - (Date.now() - lastProgressAtMs);
-    const baseSleep = meta.gap_timeout_ms <= 300 ? 30 : 100 + Math.floor(Math.random() * 50);
-    const sleepMs =
-      untilGap > 0 && untilGap < baseSleep ? untilGap + 10 : baseSleep;
-    await sleep(Math.max(15, Math.min(sleepMs, remainingBudget)));
+    const baseWait = pre.gapTimeoutMs <= 300 ? 35 : 150 + Math.floor(Math.random() * 60);
+    const waitMs = Math.max(15, Math.min(untilGap > 0 && untilGap < baseWait ? untilGap + 15 : baseWait, remainingBudget));
 
-    // Single lightweight indexed PK check for both event_results and sessions.next_seq
+    if (store.waitForLocalResult) {
+      const busHit = await store.waitForLocalResult(sessionId, seq, waitMs);
+      if (busHit) {
+        if (busHit.payload_canonical !== payloadCanonical) {
+          return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
+        }
+        return { status: busHit.http_status, body: busHit.response_json };
+      }
+    } else {
+      await sleep(waitMs);
+    }
+
+    // Lightweight stateless HTTP poll for cross-isolate visibility
     const poll = await store.pollSeqStatus(sessionId, seq);
     if (poll.result) {
       if (poll.result.payload_canonical !== payloadCanonical) {
@@ -251,11 +259,9 @@ export async function handleDecide(
       }
 
       if (seq === poll.next_seq) {
-        // Now it's our turn -> drain immediately with blocking lock!
         shouldAttemptDrain = true;
         useBlockingLock = true;
       } else if (Date.now() - lastProgressAtMs >= localGapThresholdMs) {
-        // Gap timeout expired without progress -> attempt non-blocking drain to skip missing seq
         shouldAttemptDrain = true;
         useBlockingLock = false;
       }

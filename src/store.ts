@@ -47,11 +47,18 @@ export interface InboxItem {
   arrived_at_ms: number;
 }
 
-export interface SessionMeta {
-  session_id: string;
-  next_seq: number;
-  account_ids: string[];
-  gap_timeout_ms: number;
+export interface PrecheckEnqueueResult {
+  sessionExists: boolean;
+  accountOk: boolean;
+  nextSeq: number | null;
+  gapTimeoutMs: number;
+  existingResult: StoredResult | null;
+  conflictPayloadMismatch: boolean;
+}
+
+export interface PollStatus {
+  result: StoredResult | null;
+  next_seq: number | null;
 }
 
 export interface DrainOutcome {
@@ -61,22 +68,16 @@ export interface DrainOutcome {
   nextGapDeadlineMs: number | null;
 }
 
-export interface PrecheckInfo {
-  result: StoredResult | null;
-  session: SessionMeta | null;
-}
-
-export interface PollStatus {
-  result: StoredResult | null;
-  next_seq: number | null;
-}
-
 export interface SessionStore {
   ruleCache: RuleCacheAdapter;
   getResult(sessionId: string, seq: number): Promise<StoredResult | null>;
-  getPrecheck(sessionId: string, seq: number): Promise<PrecheckInfo>;
+  precheckAndEnqueue(
+    item: InboxItem,
+    checkAccount: boolean,
+    accountId: string | null,
+    internalCounterpartyAccountId: string | null,
+  ): Promise<PrecheckEnqueueResult>;
   pollSeqStatus(sessionId: string, seq: number): Promise<PollStatus>;
-  getSessionMeta(sessionId: string): Promise<SessionMeta | null>;
   createSession(
     sessionId: string,
     seq: number,
@@ -85,7 +86,6 @@ export interface SessionStore {
     compiledRuleset: CompiledRuleset,
     compileFailed: boolean,
   ): Promise<{ status: number; body: DecideResponse | ErrorResponse }>;
-  enqueueInbox(item: InboxItem): Promise<{ conflictPayloadMismatch: boolean }>;
   updateInboxCompilation(
     sessionId: string,
     seq: number,
@@ -98,7 +98,68 @@ export interface SessionStore {
     nowMs: number,
     blockingLock: boolean,
   ): Promise<DrainOutcome>;
+  waitForLocalResult?(
+    sessionId: string,
+    seq: number,
+    timeoutMs: number,
+  ): Promise<StoredResult | null>;
 }
+
+/**
+ * In-isolate wakeup bus: after Postgres COMMIT succeeds, notify sibling waiters
+ * in the same Edge isolate in 0ms without any extra Postgres round trips.
+ * Cross-isolate waiters seamlessly fall back to Postgres HTTP polling.
+ */
+class LocalResultBus {
+  private listeners = new Map<string, Set<(res: StoredResult) => void>>();
+
+  private key(sessionId: string, seq: number): string {
+    return `${sessionId}#${seq}`;
+  }
+
+  publish(results: StoredResult[]): void {
+    for (const r of results) {
+      const k = this.key(r.session_id, r.seq);
+      const set = this.listeners.get(k);
+      if (set) {
+        this.listeners.delete(k);
+        for (const fn of set) fn(r);
+      }
+    }
+  }
+
+  wait(sessionId: string, seq: number, timeoutMs: number): Promise<StoredResult | null> {
+    const k = this.key(sessionId, seq);
+    return new Promise<StoredResult | null>((resolve) => {
+      let done = false;
+      const onResult = (res: StoredResult) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const set = this.listeners.get(k);
+        if (set) {
+          set.delete(onResult);
+          if (set.size === 0) this.listeners.delete(k);
+        }
+        resolve(null);
+      }, timeoutMs);
+
+      let set = this.listeners.get(k);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(k, set);
+      }
+      set.add(onResult);
+    });
+  }
+}
+
+const localBus = new LocalResultBus();
 
 /**
  * Shared pure drain algorithm executed inside either Postgres transaction or InMemory lock.
@@ -166,7 +227,6 @@ function runDrainLogic(
     }
 
     // nextSeq is missing while higher seq(s) are queued in inboxMap.
-    // Find earliest arrival time among queued events above nextSeq.
     let earliestWaiter = nowMs;
     for (const [s, r] of inboxMap.entries()) {
       if (s > nextSeq && r.arrived_at_ms < earliestWaiter) {
@@ -176,13 +236,12 @@ function runDrainLogic(
 
     // Progress-based wait start: while earlier events in a rush-hour burst are actively
     // arriving and processing, never prematurely expire trailing seqs; if no progress occurs,
-    // all consecutive missing slots expire together after gap_timeout_ms (+ small cold-start grace).
+    // all consecutive missing slots expire together after gap_timeout_ms (+ small grace).
     const waitStartMs = Math.max(state.last_progress_ms ?? 0, earliestWaiter);
     const graceMs = Math.min(400, Math.floor(state.config.gap_timeout_ms * 0.3));
     const deadline = waitStartMs + state.config.gap_timeout_ms + graceMs;
 
     if (nowMs >= deadline) {
-      // Gap timeout expired -> give up on nextSeq (stays absent from event_results -> late copy gets 409 STALE_SEQ)
       nextSeq++;
       changed = true;
       continue;
@@ -212,32 +271,31 @@ interface PgPoolLike {
 }
 
 /**
- * Postgres-backed store for Netlify Functions using @netlify/database (db.pool + advisory locks).
+ * Postgres-backed store using @netlify/database:
+ * - Stateless HTTP `db.sql` for precheck/enqueue/poll/rule_cache (zero WebSocket handshake storm under 30x concurrency!)
+ * - Transactional `db.pool` ONLY for createSession and the single active `seq === next_seq` drainer
+ * - Combined CTE writes + 0ms in-isolate wakeup bus
  */
 export class PostgresSessionStore implements SessionStore {
+  private db: ReturnType<typeof getDatabase>;
   private pool: PgPoolLike;
   public ruleCache: RuleCacheAdapter;
 
-  constructor(pool?: PgPoolLike) {
-    if (pool) {
-      this.pool = pool;
-    } else {
-      const edgeEnv = (
-        globalThis as unknown as { Netlify?: { env?: { get(k: string): string | undefined } } }
-      ).Netlify?.env;
-      const connStr = edgeEnv?.get("NETLIFY_DB_URL");
-      this.pool = (
-        connStr ? getDatabase({ connectionString: connStr }).pool : getDatabase().pool
-      ) as unknown as PgPoolLike;
-    }
+  constructor() {
+    const edgeEnv = (
+      globalThis as unknown as { Netlify?: { env?: { get(k: string): string | undefined } } }
+    ).Netlify?.env;
+    const connStr = edgeEnv?.get("NETLIFY_DB_URL");
+    this.db = connStr ? getDatabase({ connectionString: connStr }) : getDatabase();
+    this.pool = this.db.pool as unknown as PgPoolLike;
+
     this.ruleCache = {
       getMany: async (hashes: string[]) => {
         const out = new Map<string, CompiledRuleBody>();
         if (hashes.length === 0) return out;
-        const { rows } = await this.pool.query<{ text_hash: string; compiled_json: CompiledRuleBody }>(
-          "SELECT text_hash, compiled_json FROM rule_cache WHERE text_hash = ANY($1::text[])",
-          [hashes],
-        );
+        const rows = await this.db.sql<{ text_hash: string; compiled_json: CompiledRuleBody }>`
+          SELECT text_hash, compiled_json FROM rule_cache WHERE text_hash = ANY(${hashes}::text[])
+        `;
         for (const r of rows) {
           out.set(r.text_hash, r.compiled_json);
         }
@@ -249,93 +307,155 @@ export class PostgresSessionStore implements SessionStore {
         const texts = entries.map((e) => e.text);
         const compiled = entries.map((e) => JSON.stringify(e.compiled));
         const models = entries.map((e) => e.model);
-        await this.pool.query(
-          `INSERT INTO rule_cache (text_hash, rule_text, compiled_json, model_used)
-           SELECT * FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::text[])
-           ON CONFLICT (text_hash) DO NOTHING`,
-          [hashes, texts, compiled, models],
-        );
+        await this.db.sql`
+          INSERT INTO rule_cache (text_hash, rule_text, compiled_json, model_used)
+          SELECT * FROM unnest(${hashes}::text[], ${texts}::text[], ${compiled}::jsonb[], ${models}::text[])
+          ON CONFLICT (text_hash) DO NOTHING
+        `;
       },
     };
   }
 
+  async waitForLocalResult(
+    sessionId: string,
+    seq: number,
+    timeoutMs: number,
+  ): Promise<StoredResult | null> {
+    return localBus.wait(sessionId, seq, timeoutMs);
+  }
+
   async getResult(sessionId: string, seq: number): Promise<StoredResult | null> {
-    const { rows } = await this.pool.query<StoredResult>(
-      `SELECT session_id, seq, payload_canonical, http_status, response_json
-       FROM event_results WHERE session_id = $1 AND seq = $2`,
-      [sessionId, seq],
-    );
+    const rows = await this.db.sql<StoredResult>`
+      SELECT session_id, seq, payload_canonical, http_status, response_json
+      FROM event_results WHERE session_id = ${sessionId} AND seq = ${seq}
+    `;
     return rows[0] ?? null;
   }
 
-  async getPrecheck(sessionId: string, seq: number): Promise<PrecheckInfo> {
-    const { rows } = await this.pool.query<{
-      s_id: string | null;
+  async precheckAndEnqueue(
+    item: InboxItem,
+    checkAccount: boolean,
+    accountId: string | null,
+    internalCounterpartyAccountId: string | null,
+  ): Promise<PrecheckEnqueueResult> {
+    const eventJsonStr = JSON.stringify(item.event_json);
+    const rows = await this.db.sql<{
       next_seq: number | null;
-      account_ids: string[] | null;
       gap_timeout_ms: number | null;
-      r_seq: number | null;
-      payload_canonical: string | null;
-      http_status: number | null;
-      response_json: DecideResponse | ErrorResponse | null;
-    }>(
-      `SELECT
-         s.session_id AS s_id,
-         s.next_seq AS next_seq,
-         s.state_json->'config'->'account_ids' AS account_ids,
-         (s.state_json->'config'->>'gap_timeout_ms')::int AS gap_timeout_ms,
-         r.seq AS r_seq,
-         r.payload_canonical AS payload_canonical,
-         r.http_status AS http_status,
-         r.response_json AS response_json
-       FROM (SELECT $1::text AS sid, $2::int AS qseq) p
-       LEFT JOIN sessions s ON s.session_id = p.sid
-       LEFT JOIN event_results r ON r.session_id = p.sid AND r.seq = p.qseq`,
-      [sessionId, seq],
+      session_exists: boolean;
+      account_ok: boolean;
+      res_canonical: string | null;
+      res_status: number | null;
+      res_body: DecideResponse | ErrorResponse | null;
+      inserted: boolean;
+      inbox_canonical: string | null;
+    }>`
+      WITH
+        sess AS (
+          SELECT
+            session_id,
+            next_seq,
+            state_json->'config'->'account_ids' AS account_ids,
+            (state_json->'config'->>'gap_timeout_ms')::int AS gap_timeout_ms
+          FROM sessions
+          WHERE session_id = ${item.session_id}
+        ),
+        existing_res AS (
+          SELECT payload_canonical, http_status, response_json
+          FROM event_results
+          WHERE session_id = ${item.session_id} AND seq = ${item.seq}
+        ),
+        acct_ok AS (
+          SELECT
+            CASE
+              WHEN NOT ${checkAccount}::boolean THEN TRUE
+              WHEN NOT EXISTS (SELECT 1 FROM sess) THEN FALSE
+              WHEN NOT ((SELECT account_ids FROM sess) @> to_jsonb(${accountId ?? ""}::text)) THEN FALSE
+              WHEN ${internalCounterpartyAccountId}::text IS NOT NULL
+                   AND NOT ((SELECT account_ids FROM sess) @> to_jsonb(${internalCounterpartyAccountId}::text)) THEN FALSE
+              ELSE TRUE
+            END AS ok
+        ),
+        do_insert AS (
+          INSERT INTO event_inbox (
+            session_id, seq, payload_canonical, event_json,
+            compiled_rules_json, compile_failed, arrived_at_ms
+          )
+          SELECT
+            ${item.session_id}, ${item.seq}, ${item.payload_canonical}, ${eventJsonStr}::jsonb,
+            NULL, FALSE, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+          WHERE EXISTS (SELECT 1 FROM sess)
+            AND NOT EXISTS (SELECT 1 FROM existing_res)
+            AND (SELECT ok FROM acct_ok)
+            AND ${item.seq} >= (SELECT next_seq FROM sess)
+          ON CONFLICT (session_id, seq) DO NOTHING
+          RETURNING seq
+        ),
+        existing_inbox AS (
+          SELECT payload_canonical
+          FROM event_inbox
+          WHERE session_id = ${item.session_id} AND seq = ${item.seq}
+        )
+      SELECT
+        (SELECT next_seq FROM sess) AS next_seq,
+        (SELECT gap_timeout_ms FROM sess) AS gap_timeout_ms,
+        EXISTS (SELECT 1 FROM sess) AS session_exists,
+        (SELECT ok FROM acct_ok) AS account_ok,
+        (SELECT payload_canonical FROM existing_res) AS res_canonical,
+        (SELECT http_status FROM existing_res) AS res_status,
+        (SELECT response_json FROM existing_res) AS res_body,
+        EXISTS (SELECT 1 FROM do_insert) AS inserted,
+        (SELECT payload_canonical FROM existing_inbox) AS inbox_canonical
+    `;
+
+    const r = rows[0];
+    const existingResult: StoredResult | null =
+      r && r.res_status !== null
+        ? {
+            session_id: item.session_id,
+            seq: item.seq,
+            payload_canonical: r.res_canonical!,
+            http_status: r.res_status,
+            response_json: r.res_body!,
+          }
+        : null;
+
+    const conflictPayloadMismatch = Boolean(
+      r &&
+        !existingResult &&
+        !r.inserted &&
+        r.inbox_canonical !== null &&
+        r.inbox_canonical !== item.payload_canonical,
     );
-    const row = rows[0];
+
     return {
-      session:
-        row && row.s_id !== null
-          ? {
-              session_id: row.s_id,
-              next_seq: row.next_seq!,
-              account_ids: row.account_ids ?? [],
-              gap_timeout_ms: row.gap_timeout_ms ?? 1500,
-            }
-          : null,
-      result:
-        row && row.r_seq !== null
-          ? {
-              session_id: sessionId,
-              seq: row.r_seq,
-              payload_canonical: row.payload_canonical!,
-              http_status: row.http_status!,
-              response_json: row.response_json!,
-            }
-          : null,
+      sessionExists: Boolean(r?.session_exists),
+      accountOk: Boolean(r?.account_ok),
+      nextSeq: r?.next_seq ?? null,
+      gapTimeoutMs: r?.gap_timeout_ms ?? 1500,
+      existingResult,
+      conflictPayloadMismatch,
     };
   }
 
   async pollSeqStatus(sessionId: string, seq: number): Promise<PollStatus> {
-    const { rows } = await this.pool.query<{
+    const rows = await this.db.sql<{
       next_seq: number | null;
       r_seq: number | null;
       payload_canonical: string | null;
       http_status: number | null;
       response_json: DecideResponse | ErrorResponse | null;
-    }>(
-      `SELECT
-         s.next_seq AS next_seq,
-         r.seq AS r_seq,
-         r.payload_canonical AS payload_canonical,
-         r.http_status AS http_status,
-         r.response_json AS response_json
-       FROM (SELECT $1::text AS sid, $2::int AS qseq) p
-       LEFT JOIN sessions s ON s.session_id = p.sid
-       LEFT JOIN event_results r ON r.session_id = p.sid AND r.seq = p.qseq`,
-      [sessionId, seq],
-    );
+    }>`
+      SELECT
+        s.next_seq AS next_seq,
+        r.seq AS r_seq,
+        r.payload_canonical AS payload_canonical,
+        r.http_status AS http_status,
+        r.response_json AS response_json
+      FROM (SELECT ${sessionId}::text AS sid, ${seq}::int AS qseq) p
+      LEFT JOIN sessions s ON s.session_id = p.sid
+      LEFT JOIN event_results r ON r.session_id = p.sid AND r.seq = p.qseq
+    `;
     const row = rows[0];
     return {
       next_seq: row?.next_seq ?? null,
@@ -358,29 +478,12 @@ export class PostgresSessionStore implements SessionStore {
     compiledRuleset: CompiledRuleset | null,
     compileFailed: boolean,
   ): Promise<void> {
-    await this.pool.query(
-      `UPDATE event_inbox
-       SET compiled_rules_json = $3::jsonb, compile_failed = $4
-       WHERE session_id = $1 AND seq = $2`,
-      [sessionId, seq, compiledRuleset ? JSON.stringify(compiledRuleset) : null, compileFailed],
-    );
-  }
-
-  async getSessionMeta(sessionId: string): Promise<SessionMeta | null> {
-    const { rows } = await this.pool.query<{
-      session_id: string;
-      next_seq: number;
-      account_ids: string[];
-      gap_timeout_ms: number;
-    }>(
-      `SELECT session_id,
-              next_seq,
-              state_json->'config'->'account_ids' AS account_ids,
-              (state_json->'config'->>'gap_timeout_ms')::int AS gap_timeout_ms
-       FROM sessions WHERE session_id = $1`,
-      [sessionId],
-    );
-    return rows[0] ?? null;
+    const jsonStr = compiledRuleset ? JSON.stringify(compiledRuleset) : null;
+    await this.db.sql`
+      UPDATE event_inbox
+      SET compiled_rules_json = ${jsonStr}::jsonb, compile_failed = ${compileFailed}
+      WHERE session_id = ${sessionId} AND seq = ${seq}
+    `;
   }
 
   async createSession(
@@ -416,15 +519,21 @@ export class PostgresSessionStore implements SessionStore {
         : ACK_RESPONSE;
 
       await client.query(
-        `INSERT INTO sessions (session_id, next_seq, state_json)
-         VALUES ($1, $2, $3::jsonb)`,
-        [sessionId, seq + 1, JSON.stringify(initialState)],
-      );
-
-      await client.query(
-        `INSERT INTO event_results (session_id, seq, payload_canonical, http_status, response_json)
-         VALUES ($1, $2, $3, $4, $5::jsonb)`,
-        [sessionId, seq, payloadCanonical, httpStatus, JSON.stringify(body)],
+        `WITH ins_s AS (
+           INSERT INTO sessions (session_id, next_seq, state_json)
+           VALUES ($1, $2, $3::jsonb)
+         )
+         INSERT INTO event_results (session_id, seq, payload_canonical, http_status, response_json)
+         VALUES ($1, $4, $5, $6, $7::jsonb)`,
+        [
+          sessionId,
+          seq + 1,
+          JSON.stringify(initialState),
+          seq,
+          payloadCanonical,
+          httpStatus,
+          JSON.stringify(body),
+        ],
       );
 
       await client.query("COMMIT");
@@ -437,35 +546,6 @@ export class PostgresSessionStore implements SessionStore {
     }
   }
 
-  async enqueueInbox(item: InboxItem): Promise<{ conflictPayloadMismatch: boolean }> {
-    const { rowCount } = await this.pool.query(
-      `INSERT INTO event_inbox (
-         session_id, seq, payload_canonical, event_json,
-         compiled_rules_json, compile_failed, arrived_at_ms
-       ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)
-       ON CONFLICT (session_id, seq) DO NOTHING`,
-      [
-        item.session_id,
-        item.seq,
-        item.payload_canonical,
-        JSON.stringify(item.event_json),
-        item.compiled_rules_json ? JSON.stringify(item.compiled_rules_json) : null,
-        item.compile_failed,
-      ],
-    );
-
-    if (rowCount === 0) {
-      const { rows } = await this.pool.query<{ payload_canonical: string }>(
-        "SELECT payload_canonical FROM event_inbox WHERE session_id = $1 AND seq = $2",
-        [item.session_id, item.seq],
-      );
-      if (rows[0] && rows[0].payload_canonical !== item.payload_canonical) {
-        return { conflictPayloadMismatch: true };
-      }
-    }
-    return { conflictPayloadMismatch: false };
-  }
-
   async tryDrainSession(
     sessionId: string,
     callerSeq: number,
@@ -475,80 +555,87 @@ export class PostgresSessionStore implements SessionStore {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      if (blockingLock) {
-        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [sessionId]);
-      } else {
-        const lockRes = await client.query<{ locked: boolean }>(
-          "SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked",
-          [sessionId],
-        );
-        if (!lockRes.rows[0]?.locked) {
-          await client.query("ROLLBACK");
-          return { acquiredLock: false, myResult: null, isStale: false, nextGapDeadlineMs: null };
-        }
-      }
 
-      // Check if callerSeq already has a stored result
-      const existingRes = await client.query<StoredResult>(
-        `SELECT session_id, seq, payload_canonical, http_status, response_json
-         FROM event_results WHERE session_id = $1 AND seq = $2`,
-        [sessionId, callerSeq],
-      );
-      if (existingRes.rows[0]) {
-        await client.query(
-          "DELETE FROM event_inbox WHERE session_id = $1 AND seq = $2",
-          [sessionId, callerSeq],
-        );
-        await client.query("COMMIT");
-        return {
-          acquiredLock: true,
-          myResult: existingRes.rows[0],
-          isStale: false,
-          nextGapDeadlineMs: null,
-        };
-      }
-
+      // Row-level lock on sessions row IS our per-session serializing mutex (and in READ COMMITTED,
+      // PostgreSQL automatically re-reads the latest committed row after acquiring FOR UPDATE!).
+      const lockClause = blockingLock ? "FOR UPDATE" : "FOR UPDATE SKIP LOCKED";
       const sessRes = await client.query<{
         next_seq: number;
         state_json: SessionState;
         db_now_ms: string | number;
       }>(
         `SELECT next_seq, state_json, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS db_now_ms
-         FROM sessions WHERE session_id = $1 FOR UPDATE`,
+         FROM sessions WHERE session_id = $1 ${lockClause}`,
         [sessionId],
       );
+
       if (!sessRes.rows[0]) {
-        await client.query("COMMIT");
-        return { acquiredLock: true, myResult: null, isStale: false, nextGapDeadlineMs: null };
+        await client.query("ROLLBACK");
+        return {
+          acquiredLock: false,
+          myResult: null,
+          isStale: false,
+          nextGapDeadlineMs: null,
+        };
       }
 
       const startNextSeq = sessRes.rows[0].next_seq;
       const state = sessRes.rows[0].state_json;
       const dbNowMs = Number(sessRes.rows[0].db_now_ms);
 
-      const inboxRes = await client.query<{
-        session_id: string;
-        seq: number;
-        payload_canonical: string;
-        event_json: BaseEvent;
-        compiled_rules_json: CompiledRuleset | null;
-        compile_failed: boolean;
-        arrived_at_ms: string | number;
+      // Single round trip: fetch existing result for callerSeq AND all queued inbox rows
+      const bundleRes = await client.query<{
+        existing_res: StoredResult | null;
+        inbox_rows: Array<{
+          session_id: string;
+          seq: number;
+          payload_canonical: string;
+          event_json: BaseEvent;
+          compiled_rules_json: CompiledRuleset | null;
+          compile_failed: boolean;
+          arrived_at_ms: string | number;
+        }>;
       }>(
-        `SELECT session_id, seq, payload_canonical, event_json,
-                compiled_rules_json, compile_failed, arrived_at_ms
-         FROM event_inbox WHERE session_id = $1 ORDER BY seq ASC`,
-        [sessionId],
+        `SELECT
+           (SELECT row_to_json(r) FROM (
+              SELECT session_id, seq, payload_canonical, http_status, response_json
+              FROM event_results WHERE session_id = $1 AND seq = $2
+            ) r) AS existing_res,
+           COALESCE(
+             (SELECT json_agg(i ORDER BY i.seq ASC) FROM (
+                SELECT session_id, seq, payload_canonical, event_json,
+                       compiled_rules_json, compile_failed, arrived_at_ms
+                FROM event_inbox WHERE session_id = $1
+              ) i),
+             '[]'::json
+           ) AS inbox_rows`,
+        [sessionId, callerSeq],
       );
 
-      const inboxRows: InboxItem[] = inboxRes.rows.map((r) => ({
+      const existing = bundleRes.rows[0]?.existing_res ?? null;
+      if (existing) {
+        await client.query("DELETE FROM event_inbox WHERE session_id = $1 AND seq = $2", [
+          sessionId,
+          callerSeq,
+        ]);
+        await client.query("COMMIT");
+        return {
+          acquiredLock: true,
+          myResult: existing,
+          isStale: false,
+          nextGapDeadlineMs: null,
+        };
+      }
+
+      const inboxRows: InboxItem[] = (bundleRes.rows[0]?.inbox_rows ?? []).map((r) => ({
         ...r,
         arrived_at_ms: Number(r.arrived_at_ms),
       }));
 
       const drain = runDrainLogic(sessionId, startNextSeq, state, inboxRows, dbNowMs);
 
-      if (drain.newResults.length > 0) {
+      // Single combined CTE write round trip for results + inbox cleanup + session update!
+      if (drain.changed || drain.newResults.length > 0 || drain.deleteInboxSeqs.length > 0) {
         const sids = drain.newResults.map((r) => r.session_id);
         const seqs = drain.newResults.map((r) => r.seq);
         const canons = drain.newResults.map((r) => r.payload_canonical);
@@ -556,32 +643,42 @@ export class PostgresSessionStore implements SessionStore {
         const bodies = drain.newResults.map((r) => JSON.stringify(r.response_json));
 
         await client.query(
-          `INSERT INTO event_results (session_id, seq, payload_canonical, http_status, response_json)
-           SELECT * FROM unnest($1::text[], $2::int[], $3::text[], $4::int[], $5::jsonb[])
-           ON CONFLICT (session_id, seq) DO NOTHING`,
-          [sids, seqs, canons, statuses, bodies],
-        );
-      }
-
-      if (drain.deleteInboxSeqs.length > 0) {
-        await client.query(
-          "DELETE FROM event_inbox WHERE session_id = $1 AND seq = ANY($2::int[])",
-          [sessionId, drain.deleteInboxSeqs],
-        );
-      }
-
-      if (drain.changed) {
-        await client.query(
-          "UPDATE sessions SET next_seq = $2, state_json = $3::jsonb, updated_at = NOW() WHERE session_id = $1",
-          [sessionId, drain.nextSeq, JSON.stringify(state)],
+          `WITH
+             ins_res AS (
+               INSERT INTO event_results (session_id, seq, payload_canonical, http_status, response_json)
+               SELECT * FROM unnest($1::text[], $2::int[], $3::text[], $4::int[], $5::jsonb[])
+               ON CONFLICT (session_id, seq) DO NOTHING
+             ),
+             del_inbox AS (
+               DELETE FROM event_inbox
+               WHERE session_id = $6 AND seq = ANY($7::int[])
+             )
+           UPDATE sessions
+           SET next_seq = $8, state_json = $9::jsonb, updated_at = NOW()
+           WHERE session_id = $6`,
+          [
+            sids,
+            seqs,
+            canons,
+            statuses,
+            bodies,
+            sessionId,
+            drain.deleteInboxSeqs,
+            drain.nextSeq,
+            JSON.stringify(state),
+          ],
         );
       }
 
       await client.query("COMMIT");
 
+      // Publish committed results to any sibling waiters in this Edge isolate (0ms wakeup!)
+      if (drain.newResults.length > 0) {
+        localBus.publish(drain.newResults);
+      }
+
       const myResult = drain.newResults.find((r) => r.seq === callerSeq) ?? null;
       const isStale = !myResult && callerSeq < drain.nextSeq;
-      // Convert DB-clock gap deadline to caller's local wall-clock delta to avoid clock skew
       const localGapDeadlineMs =
         drain.nextGapDeadlineMs !== null
           ? nowMs + Math.max(0, drain.nextGapDeadlineMs - dbNowMs)
@@ -610,6 +707,7 @@ export class InMemorySessionStore implements SessionStore {
   private inbox = new Map<string, Map<number, InboxItem>>();
   private results = new Map<string, Map<number, StoredResult>>();
   private cache = new Map<string, CompiledRuleBody>();
+  private bus = new LocalResultBus();
 
   public ruleCache: RuleCacheAdapter = {
     getMany: async (hashes) => {
@@ -627,14 +725,71 @@ export class InMemorySessionStore implements SessionStore {
     },
   };
 
+  async waitForLocalResult(
+    sessionId: string,
+    seq: number,
+    timeoutMs: number,
+  ): Promise<StoredResult | null> {
+    return this.bus.wait(sessionId, seq, timeoutMs);
+  }
+
   async getResult(sessionId: string, seq: number): Promise<StoredResult | null> {
     return this.results.get(sessionId)?.get(seq) ?? null;
   }
 
-  async getPrecheck(sessionId: string, seq: number): Promise<PrecheckInfo> {
+  async precheckAndEnqueue(
+    item: InboxItem,
+    checkAccount: boolean,
+    accountId: string | null,
+    internalCounterpartyAccountId: string | null,
+  ): Promise<PrecheckEnqueueResult> {
+    const existingResult = await this.getResult(item.session_id, item.seq);
+    const s = this.sessions.get(item.session_id);
+    if (!s) {
+      return {
+        sessionExists: false,
+        accountOk: false,
+        nextSeq: null,
+        gapTimeoutMs: 1500,
+        existingResult,
+        conflictPayloadMismatch: false,
+      };
+    }
+
+    let accountOk = true;
+    if (checkAccount) {
+      if (!accountId || !s.state.config.account_ids.includes(accountId)) {
+        accountOk = false;
+      } else if (
+        internalCounterpartyAccountId !== null &&
+        !s.state.config.account_ids.includes(internalCounterpartyAccountId)
+      ) {
+        accountOk = false;
+      }
+    }
+
+    let conflictPayloadMismatch = false;
+    if (!existingResult && accountOk && item.seq >= s.next_seq) {
+      let map = this.inbox.get(item.session_id);
+      if (!map) {
+        map = new Map();
+        this.inbox.set(item.session_id, map);
+      }
+      const existingInbox = map.get(item.seq);
+      if (existingInbox) {
+        conflictPayloadMismatch = existingInbox.payload_canonical !== item.payload_canonical;
+      } else {
+        map.set(item.seq, item);
+      }
+    }
+
     return {
-      result: await this.getResult(sessionId, seq),
-      session: await this.getSessionMeta(sessionId),
+      sessionExists: true,
+      accountOk,
+      nextSeq: s.next_seq,
+      gapTimeoutMs: s.state.config.gap_timeout_ms,
+      existingResult,
+      conflictPayloadMismatch,
     };
   }
 
@@ -657,17 +812,6 @@ export class InMemorySessionStore implements SessionStore {
       row.compiled_rules_json = compiledRuleset;
       row.compile_failed = compileFailed;
     }
-  }
-
-  async getSessionMeta(sessionId: string): Promise<SessionMeta | null> {
-    const s = this.sessions.get(sessionId);
-    if (!s) return null;
-    return {
-      session_id: sessionId,
-      next_seq: s.next_seq,
-      account_ids: s.state.config.account_ids,
-      gap_timeout_ms: s.state.config.gap_timeout_ms,
-    };
   }
 
   async createSession(
@@ -707,20 +851,6 @@ export class InMemorySessionStore implements SessionStore {
     return { status: httpStatus, body };
   }
 
-  async enqueueInbox(item: InboxItem): Promise<{ conflictPayloadMismatch: boolean }> {
-    let map = this.inbox.get(item.session_id);
-    if (!map) {
-      map = new Map();
-      this.inbox.set(item.session_id, map);
-    }
-    const existing = map.get(item.seq);
-    if (existing) {
-      return { conflictPayloadMismatch: existing.payload_canonical !== item.payload_canonical };
-    }
-    map.set(item.seq, item);
-    return { conflictPayloadMismatch: false };
-  }
-
   async tryDrainSession(
     sessionId: string,
     callerSeq: number,
@@ -756,6 +886,10 @@ export class InMemorySessionStore implements SessionStore {
     }
     if (drain.changed) {
       s.next_seq = drain.nextSeq;
+    }
+
+    if (drain.newResults.length > 0) {
+      this.bus.publish(drain.newResults);
     }
 
     const myResult = drain.newResults.find((r) => r.seq === callerSeq) ?? null;
