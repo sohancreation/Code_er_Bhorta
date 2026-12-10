@@ -93,7 +93,7 @@ export async function handleDecide(
     );
   }
 
-  // 2 & 3. Combined fast idempotency + session existence + account validation (single DB round trip!)
+  // 2 & 3. Combined fast idempotency + session existence + account validation (1 SQL query!)
   const precheck = await store.getPrecheck(sessionId, seq);
   if (precheck.result) {
     if (precheck.result.payload_canonical !== payloadCanonical) {
@@ -132,11 +132,27 @@ export async function handleDecide(
     return { status: 409, body: { error: "STALE_SEQ" } };
   }
 
-  // 5. Compile RULES_UPDATE outside DB locks
-  let compiledRuleset: CompiledRuleset | null = null;
-  let compileFailed = false;
+  // 5. Enqueue into inbox FIRST (lock-free insert; for RULES_UPDATE, registering before LLM
+  //    prevents higher-seq events from falsely timing out this seq while compiling!)
+  const arrivedAtMs = Date.now();
+  const enq = await store.enqueueInbox({
+    session_id: sessionId,
+    seq,
+    payload_canonical: payloadCanonical,
+    event_json: event,
+    compiled_rules_json: null,
+    compile_failed: false,
+    arrived_at_ms: arrivedAtMs,
+  });
+  if (enq.conflictPayloadMismatch) {
+    return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
+  }
+
+  // 6. Compile RULES_UPDATE outside DB locks, then update inbox row
   if (event.type === "RULES_UPDATE") {
     const rawRules = event.rules as RawRuleset;
+    let compiledRuleset: CompiledRuleset | null = null;
+    let compileFailed = false;
     try {
       compiledRuleset = await compileRuleset(rawRules, {
         cache: store.ruleCache,
@@ -147,35 +163,26 @@ export async function handleDecide(
       console.error(`RULES_UPDATE compile failed for ${sessionId} seq ${seq}:`, err);
       compileFailed = true;
     }
+    await store.updateInboxCompilation(sessionId, seq, compiledRuleset, compileFailed);
   }
 
-  // 6. Enqueue into inbox (lock-free insert with conflict check)
-  const arrivedAtMs = Date.now();
-  const enq = await store.enqueueInbox({
-    session_id: sessionId,
-    seq,
-    payload_canonical: payloadCanonical,
-    event_json: event,
-    compiled_rules_json: compiledRuleset,
-    compile_failed: compileFailed,
-    arrived_at_ms: arrivedAtMs,
-  });
-  if (enq.conflictPayloadMismatch) {
-    return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
-  }
+  // 7. Zero-contention cooperative drain & gentle poll loop!
+  //    ONLY call tryDrainSession immediately if seq === next_seq (it's our turn!),
+  //    OR once gap_timeout_ms (+ grace) has elapsed without progress.
+  //    Higher-seq waiters in a 30-request rush hour do NOT hammer Postgres locks!
+  let lastObservedNextSeq = meta.next_seq;
+  let lastProgressAtMs = Date.now();
+  const gapGraceMs = Math.min(400, Math.floor(meta.gap_timeout_ms * 0.3));
+  const localGapThresholdMs = meta.gap_timeout_ms + gapGraceMs;
 
-  // 7. Cooperative drain & wait loop
-  let nextGapDeadlineMs: number | null = null;
-  let lastDrainAttemptMs = 0;
+  let shouldAttemptDrain = seq === meta.next_seq;
+  let useBlockingLock = seq === meta.next_seq;
 
   while (Date.now() - startMs < maxWaitMs) {
     const now = Date.now();
-    const gapExpired = nextGapDeadlineMs !== null && now >= nextGapDeadlineMs;
-    const shouldDrain = lastDrainAttemptMs === 0 || gapExpired || now - lastDrainAttemptMs >= 160;
 
-    if (shouldDrain) {
-      lastDrainAttemptMs = now;
-      const drain = await store.tryDrainSession(sessionId, seq, now, gapExpired);
+    if (shouldAttemptDrain) {
+      const drain = await store.tryDrainSession(sessionId, seq, now, useBlockingLock);
 
       if (drain.myResult) {
         if (drain.myResult.payload_canonical !== payloadCanonical) {
@@ -195,35 +202,56 @@ export async function handleDecide(
         return { status: 409, body: { error: "STALE_SEQ" } };
       }
 
-      if (drain.acquiredLock) {
-        nextGapDeadlineMs = drain.nextGapDeadlineMs;
-      } else {
-        // Another Lambda currently holds the session lock; retry promptly after short sleep
-        lastDrainAttemptMs = now - 130;
-      }
+      shouldAttemptDrain = false;
+      useBlockingLock = false;
     }
 
-    // Lock-free check if another Lambda already drained our event
-    const ready = await store.getResult(sessionId, seq);
-    if (ready) {
-      if (ready.payload_canonical !== payloadCanonical) {
-        return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
-      }
-      return { status: ready.http_status, body: ready.response_json };
-    }
-
-    const nowAfter = Date.now();
-    const remainingBudget = maxWaitMs - (nowAfter - startMs);
+    // Gentle jittered sleep (prevents thundering herd on Postgres under 30-request rush hours)
+    const remainingBudget = maxWaitMs - (Date.now() - startMs);
     if (remainingBudget <= 0) break;
 
-    let sleepMs = 35;
-    if (nextGapDeadlineMs !== null) {
-      const untilGap = nextGapDeadlineMs - nowAfter;
-      if (untilGap > 0 && untilGap < sleepMs) {
-        sleepMs = untilGap + 5;
+    const untilGap = localGapThresholdMs - (Date.now() - lastProgressAtMs);
+    const baseSleep = meta.gap_timeout_ms <= 300 ? 30 : 100 + Math.floor(Math.random() * 50);
+    const sleepMs =
+      untilGap > 0 && untilGap < baseSleep ? untilGap + 10 : baseSleep;
+    await sleep(Math.max(15, Math.min(sleepMs, remainingBudget)));
+
+    // Single lightweight indexed PK check for both event_results and sessions.next_seq
+    const poll = await store.pollSeqStatus(sessionId, seq);
+    if (poll.result) {
+      if (poll.result.payload_canonical !== payloadCanonical) {
+        return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
+      }
+      return { status: poll.result.http_status, body: poll.result.response_json };
+    }
+
+    if (poll.next_seq !== null) {
+      if (seq < poll.next_seq) {
+        const resCheck = await store.getResult(sessionId, seq);
+        if (resCheck) {
+          if (resCheck.payload_canonical !== payloadCanonical) {
+            return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
+          }
+          return { status: resCheck.http_status, body: resCheck.response_json };
+        }
+        return { status: 409, body: { error: "STALE_SEQ" } };
+      }
+
+      if (poll.next_seq > lastObservedNextSeq) {
+        lastObservedNextSeq = poll.next_seq;
+        lastProgressAtMs = Date.now();
+      }
+
+      if (seq === poll.next_seq) {
+        // Now it's our turn -> drain immediately with blocking lock!
+        shouldAttemptDrain = true;
+        useBlockingLock = true;
+      } else if (Date.now() - lastProgressAtMs >= localGapThresholdMs) {
+        // Gap timeout expired without progress -> attempt non-blocking drain to skip missing seq
+        shouldAttemptDrain = true;
+        useBlockingLock = false;
       }
     }
-    await sleep(Math.max(10, Math.min(sleepMs, remainingBudget)));
   }
 
   // Final blocking drain attempt before timeout

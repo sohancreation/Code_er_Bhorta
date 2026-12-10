@@ -47,10 +47,16 @@ export interface PrecheckInfo {
   session: SessionMeta | null;
 }
 
+export interface PollStatus {
+  result: StoredResult | null;
+  next_seq: number | null;
+}
+
 export interface SessionStore {
   ruleCache: RuleCacheAdapter;
   getResult(sessionId: string, seq: number): Promise<StoredResult | null>;
   getPrecheck(sessionId: string, seq: number): Promise<PrecheckInfo>;
+  pollSeqStatus(sessionId: string, seq: number): Promise<PollStatus>;
   getSessionMeta(sessionId: string): Promise<SessionMeta | null>;
   createSession(
     sessionId: string,
@@ -61,6 +67,12 @@ export interface SessionStore {
     compileFailed: boolean,
   ): Promise<{ status: number; body: DecideResponse | ErrorResponse }>;
   enqueueInbox(item: InboxItem): Promise<{ conflictPayloadMismatch: boolean }>;
+  updateInboxCompilation(
+    sessionId: string,
+    seq: number,
+    compiledRuleset: CompiledRuleset | null,
+    compileFailed: boolean,
+  ): Promise<void>;
   tryDrainSession(
     sessionId: string,
     callerSeq: number,
@@ -105,6 +117,14 @@ function runDrainLogic(
   while (inboxMap.size > 0) {
     const row = inboxMap.get(nextSeq);
     if (row) {
+      // If RULES_UPDATE is still compiling asynchronously, wait for compilation rather than skipping!
+      if (
+        row.event_json.type === "RULES_UPDATE" &&
+        row.compiled_rules_json === null &&
+        !row.compile_failed
+      ) {
+        break;
+      }
       const res = applyEventToSession(
         state,
         row.event_json,
@@ -139,7 +159,7 @@ function runDrainLogic(
     // arriving and processing, never prematurely expire trailing seqs; if no progress occurs,
     // all consecutive missing slots expire together after gap_timeout_ms (+ small cold-start grace).
     const waitStartMs = Math.max(state.last_progress_ms ?? 0, earliestWaiter);
-    const graceMs = Math.min(350, Math.floor(state.config.gap_timeout_ms * 0.25));
+    const graceMs = Math.min(400, Math.floor(state.config.gap_timeout_ms * 0.3));
     const deadline = waitStartMs + state.config.gap_timeout_ms + graceMs;
 
     if (nowMs >= deadline) {
@@ -266,6 +286,55 @@ export class PostgresSessionStore implements SessionStore {
             }
           : null,
     };
+  }
+
+  async pollSeqStatus(sessionId: string, seq: number): Promise<PollStatus> {
+    const { rows } = await this.pool.query<{
+      next_seq: number | null;
+      r_seq: number | null;
+      payload_canonical: string | null;
+      http_status: number | null;
+      response_json: DecideResponse | ErrorResponse | null;
+    }>(
+      `SELECT
+         s.next_seq AS next_seq,
+         r.seq AS r_seq,
+         r.payload_canonical AS payload_canonical,
+         r.http_status AS http_status,
+         r.response_json AS response_json
+       FROM (SELECT $1::text AS sid, $2::int AS qseq) p
+       LEFT JOIN sessions s ON s.session_id = p.sid
+       LEFT JOIN event_results r ON r.session_id = p.sid AND r.seq = p.qseq`,
+      [sessionId, seq],
+    );
+    const row = rows[0];
+    return {
+      next_seq: row?.next_seq ?? null,
+      result:
+        row && row.r_seq !== null
+          ? {
+              session_id: sessionId,
+              seq: row.r_seq,
+              payload_canonical: row.payload_canonical!,
+              http_status: row.http_status!,
+              response_json: row.response_json!,
+            }
+          : null,
+    };
+  }
+
+  async updateInboxCompilation(
+    sessionId: string,
+    seq: number,
+    compiledRuleset: CompiledRuleset | null,
+    compileFailed: boolean,
+  ): Promise<void> {
+    await this.pool.query(
+      `UPDATE event_inbox
+       SET compiled_rules_json = $3::jsonb, compile_failed = $4
+       WHERE session_id = $1 AND seq = $2`,
+      [sessionId, seq, compiledRuleset ? JSON.stringify(compiledRuleset) : null, compileFailed],
+    );
   }
 
   async getSessionMeta(sessionId: string): Promise<SessionMeta | null> {
@@ -538,6 +607,27 @@ export class InMemorySessionStore implements SessionStore {
       result: await this.getResult(sessionId, seq),
       session: await this.getSessionMeta(sessionId),
     };
+  }
+
+  async pollSeqStatus(sessionId: string, seq: number): Promise<PollStatus> {
+    const s = this.sessions.get(sessionId);
+    return {
+      next_seq: s ? s.next_seq : null,
+      result: await this.getResult(sessionId, seq),
+    };
+  }
+
+  async updateInboxCompilation(
+    sessionId: string,
+    seq: number,
+    compiledRuleset: CompiledRuleset | null,
+    compileFailed: boolean,
+  ): Promise<void> {
+    const row = this.inbox.get(sessionId)?.get(seq);
+    if (row) {
+      row.compiled_rules_json = compiledRuleset;
+      row.compile_failed = compileFailed;
+    }
   }
 
   async getSessionMeta(sessionId: string): Promise<SessionMeta | null> {
