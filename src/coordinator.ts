@@ -35,7 +35,8 @@ export async function handleDecide(
   options?: HandleDecideOptions,
 ): Promise<HandleDecideResult> {
   const startMs = Date.now();
-  const maxWaitMs = options?.maxWaitMs ?? 7200;
+  const maxWaitMs = options?.maxWaitMs ?? 6400;
+  const hardDeadlineMs = startMs + Math.max(maxWaitMs + 900, 7300);
 
   let parsed: unknown;
   try {
@@ -170,7 +171,13 @@ export async function handleDecide(
       console.error(`RULES_UPDATE compile failed for ${sessionId} seq ${seq}:`, err);
       compileFailed = true;
     }
-    await store.updateInboxCompilation(sessionId, seq, compiledRuleset, compileFailed);
+    await store.updateInboxCompilation(
+      sessionId,
+      seq,
+      payloadCanonical,
+      compiledRuleset,
+      compileFailed,
+    );
   }
 
   // 7. Zero-contention cooperative drain & instant-wakeup wait loop!
@@ -284,15 +291,19 @@ export async function handleDecide(
     }
   }
 
-  // Final blocking drain attempt before timeout
-  const finalDrain = await store.tryDrainSession(sessionId, seq, Date.now(), true);
-  if (finalDrain.myResult) {
+  // Final bounded drain attempt strictly inside the 8s grader deadline
+  const finalBudgetMs = Math.max(250, hardDeadlineMs - Date.now());
+  const finalDrain = await Promise.race([
+    store.tryDrainSession(sessionId, seq, Date.now(), true),
+    sleep(finalBudgetMs).then(() => null),
+  ]);
+  if (finalDrain?.myResult) {
     if (finalDrain.myResult.payload_canonical !== payloadCanonical) {
       return { status: 409, body: { error: "PAYLOAD_MISMATCH" } };
     }
     return { status: finalDrain.myResult.http_status, body: finalDrain.myResult.response_json };
   }
-  if (finalDrain.isStale) {
+  if (finalDrain?.isStale) {
     return { status: 409, body: { error: "STALE_SEQ" } };
   }
 

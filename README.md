@@ -80,7 +80,8 @@ npx netlify dev
 
 ### Run Live End-to-End Verification Against a Deployed URL
 ```bash
-npx tsx scripts/verify_live.ts https://code-er-bhorta-nightwatch.netlify.app
+# Include the Night 0 practice JSON path as the 2nd arg to replay Night 0 live through the real AI compiler
+npx tsx scripts/verify_live.ts https://code-er-bhorta-nightwatch.netlify.app /path/to/Night_Watch_Night_0.json
 npx tsx scripts/benchmark_compiler.ts https://code-er-bhorta-nightwatch.netlify.app
 npx tsx scripts/benchmark_all_keywords.ts https://code-er-bhorta-nightwatch.netlify.app
 npx tsx scripts/stress_multinight.ts https://code-er-bhorta-nightwatch.netlify.app

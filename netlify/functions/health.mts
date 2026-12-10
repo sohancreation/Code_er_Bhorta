@@ -11,7 +11,7 @@ export default async (req: Request): Promise<Response> => {
     const db = getDatabase();
     await Promise.race([
       db.sql`SELECT 1`,
-      new Promise((resolve) => setTimeout(resolve, 4000)),
+      new Promise((resolve) => setTimeout(resolve, 8000)),
     ]);
   } catch {
     // Never fail /health on a transient warm-up error

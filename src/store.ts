@@ -90,6 +90,7 @@ export interface SessionStore {
   updateInboxCompilation(
     sessionId: string,
     seq: number,
+    payloadCanonical: string,
     compiledRuleset: CompiledRuleset | null,
     compileFailed: boolean,
   ): Promise<void>;
@@ -479,6 +480,7 @@ export class PostgresSessionStore implements SessionStore {
   async updateInboxCompilation(
     sessionId: string,
     seq: number,
+    payloadCanonical: string,
     compiledRuleset: CompiledRuleset | null,
     compileFailed: boolean,
   ): Promise<void> {
@@ -486,7 +488,7 @@ export class PostgresSessionStore implements SessionStore {
     await this.db.sql`
       UPDATE event_inbox
       SET compiled_rules_json = ${jsonStr}::jsonb, compile_failed = ${compileFailed}
-      WHERE session_id = ${sessionId} AND seq = ${seq}
+      WHERE session_id = ${sessionId} AND seq = ${seq} AND payload_canonical = ${payloadCanonical}
     `;
   }
 
@@ -819,11 +821,12 @@ export class InMemorySessionStore implements SessionStore {
   async updateInboxCompilation(
     sessionId: string,
     seq: number,
+    payloadCanonical: string,
     compiledRuleset: CompiledRuleset | null,
     compileFailed: boolean,
   ): Promise<void> {
     const row = this.inbox.get(sessionId)?.get(seq);
-    if (row) {
+    if (row && row.payload_canonical === payloadCanonical) {
       row.compiled_rules_json = compiledRuleset;
       row.compile_failed = compileFailed;
     }

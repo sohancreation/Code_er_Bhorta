@@ -398,6 +398,15 @@ function collectLeafFacts(cond: Condition, out: string[]): void {
  */
 function checkFactsValidity(when: Condition, originalRuleText: string): string | null {
   const unquoted = stripQuotedStrings(originalRuleText);
+  const lower = unquoted.toLowerCase();
+  const saysExclusive =
+    /\b(?:not\s+counting\s+this|does\s+not\s+count|doesn['’]t\s+count|excluding\s+this)\b/.test(
+      lower,
+    );
+  const saysInclusive =
+    /\b(?:including\s+this|counting\s+this|this\s+(?:event|payment|transfer)\s+also\s+counts)\b/.test(
+      lower,
+    );
   const facts: string[] = [];
   collectLeafFacts(when, facts);
   for (const fact of facts) {
@@ -411,6 +420,23 @@ function checkFactsValidity(when: Condition, originalRuleText: string): string |
         const re = new RegExp(`\\b${win}\\b`);
         if (!re.test(unquoted)) {
           return `Feature "${fact}" has window ${win} minutes, but the number ${win} does not appear in the rule text. Pick the exact matching window keyword or use "unknown.<name>" if that window is not in the table.`;
+        }
+      }
+      // Deterministic inclusive-vs-exclusive guard on the two confusable same-window pairs
+      if (saysExclusive && !saysInclusive) {
+        if (fact === "f.out_sum_30m_inc") {
+          return `Rule text explicitly excludes the current event; use "f.out_sum_30m" instead of "f.out_sum_30m_inc".`;
+        }
+        if (fact === "f.senders_to_cp_60m") {
+          return `Rule text explicitly excludes the current event; use "f.payers_60m" instead of "f.senders_to_cp_60m".`;
+        }
+      }
+      if (saysInclusive && !saysExclusive) {
+        if (fact === "f.out_sum_30m") {
+          return `Rule text explicitly includes the current event; use "f.out_sum_30m_inc" instead of "f.out_sum_30m".`;
+        }
+        if (fact === "f.payers_60m") {
+          return `Rule text explicitly includes the current event; use "f.senders_to_cp_60m" instead of "f.payers_60m".`;
         }
       }
     }
@@ -612,10 +638,13 @@ export async function compileSingleRuleText(
   let lastErr: unknown = new Error("Compilation failed");
   let retryHint = "";
 
+  // Tight progressive per-provider caps so all 4 providers fit inside the 6.5s compile budget
+  const stepCaps = [2600, 1900, 1300, 1000];
   for (let i = 0; i < attempts.length; i++) {
     const remaining = deadline - Date.now();
-    if (remaining < 400) break;
-    const stepTimeout = i === 0 ? Math.min(3500, remaining) : Math.min(3000, remaining);
+    if (remaining < 350) break;
+    const cap = stepCaps[i] ?? 1200;
+    const stepTimeout = Math.min(cap, remaining);
     const attempt = attempts[i];
     const promptText = retryHint
       ? `${ruleText}\n\n[CORRECTION REQUIRED FROM PREVIOUS ATTEMPT: ${retryHint}]`
