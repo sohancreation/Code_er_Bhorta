@@ -230,7 +230,7 @@ export function extractOutcomeHint(text: string): OutcomeHint {
 
   let decision: Decision | undefined;
   const hasDecline = /\bdecline\b/.test(unquoted);
-  const hasHold = /\bhold\s+it\b|\bhold\s+the\b|\bhold\s+this\b/.test(unquoted);
+  const hasHold = /\bhold\s+(?:it|the|this|for)\b/.test(unquoted);
   const hasApprove = /\bapprove\b/.test(unquoted);
 
   const matchCount = Number(hasDecline) + Number(hasHold) + Number(hasApprove);
@@ -255,7 +255,7 @@ export function extractOutcomeHint(text: string): OutcomeHint {
   const freeze = /\bfreeze\s+the\s+account\b/.test(unquoted);
 
   let stop: boolean | undefined;
-  const hasStopTrue = /\b(?:don't|do\s+not|dont)\s+check\s+any\s+further\s+rules\b/.test(unquoted);
+  const hasStopTrue = /\b(?:don['’]t|do\s+not|dont)\s+check\s+any\s+further\s+rules\b/.test(unquoted);
   const hasStopFalse = /\bkeep\s+checking\s+the\s+rest\b/.test(unquoted);
   if (hasStopTrue && !hasStopFalse) stop = true;
   else if (hasStopFalse && !hasStopTrue) stop = false;
