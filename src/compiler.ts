@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { VALID_DECISIONS, VALID_OPERATORS, VALID_RULE_REASONS } from "./keywords.ts";
+import {
+  ALL_KNOWN_KEYWORDS,
+  VALID_DECISIONS,
+  VALID_OPERATORS,
+  VALID_RULE_REASONS,
+} from "./keywords.ts";
 
 function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
@@ -371,36 +376,43 @@ function collectLeafFacts(cond: Condition, out: string[]): void {
 /**
  * Rule Language §1.7 guarantees numbers are always written in exact digits ("60", never "an hour").
  * Therefore any windowed feature `f.*_<N>m` emitted by the LLM MUST have `\b<N>\b` present in
- * the unquoted rule text. Rejecting mismatches prevents cross-window hallucinations (e.g., 60m vs 30m).
+ * the unquoted rule text. Also any fact not in ALL_KNOWN_KEYWORDS MUST start with "unknown."
+ * (preventing hallucinated typos like "f.cash_count_10m" instead of "f.cashouts_10m").
  */
-function hasConsistentFeatureWindows(when: Condition, originalRuleText: string): boolean {
+function checkFactsValidity(when: Condition, originalRuleText: string): string | null {
   const unquoted = stripQuotedStrings(originalRuleText);
   const facts: string[] = [];
   collectLeafFacts(when, facts);
   for (const fact of facts) {
-    if (!fact.startsWith("f.")) continue;
-    const m = /_(\d+)m(?:_inc)?$/.exec(fact);
-    if (!m) continue;
-    const win = m[1];
-    const re = new RegExp(`\\b${win}\\b`);
-    if (!re.test(unquoted)) {
-      return false;
+    if (!ALL_KNOWN_KEYWORDS.has(fact) && !fact.startsWith("unknown.")) {
+      return `Invalid keyword "${fact}" is not in the Keyword Table. Use an exact keyword from the Keyword Table (e.g. f.cashouts_10m, f.cp_senders_30m, f.out_cnt_60m, f.card_cnt_5m, f.failed_25m) or prefix with "unknown." if truly undefined.`;
+    }
+    if (fact.startsWith("f.")) {
+      const m = /_(\d+)m(?:_inc)?$/.exec(fact);
+      if (m) {
+        const win = m[1];
+        const re = new RegExp(`\\b${win}\\b`);
+        if (!re.test(unquoted)) {
+          return `Feature "${fact}" has window ${win} minutes, but the number ${win} does not appear in the rule text. Pick the exact matching window keyword or use "unknown.<name>" if that window is not in the table.`;
+        }
+      }
     }
   }
-  return true;
+  return null;
 }
 
-export function parseAndValidateCompiledRule(rawJsonText: string, originalRuleText: string): CompiledRuleBody | null {
+export function validateCompiledRuleDetailed(
+  rawJsonText: string,
+  originalRuleText: string,
+): { ok: true; compiled: CompiledRuleBody } | { ok: false; reason: string } {
   let cleaned = rawJsonText.trim();
-  // Strip accidental markdown code fences
   if (cleaned.startsWith("```")) {
     cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
   }
-  // Extract outermost JSON object if extra text surrounded it
   const firstBrace = cleaned.indexOf("{");
   const lastBrace = cleaned.lastIndexOf("}");
   if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-    return null;
+    return { ok: false, reason: "Response did not contain a valid JSON object." };
   }
   cleaned = cleaned.slice(firstBrace, lastBrace + 1);
 
@@ -408,22 +420,25 @@ export function parseAndValidateCompiledRule(rawJsonText: string, originalRuleTe
   try {
     parsed = JSON.parse(cleaned);
   } catch {
-    return null;
+    return { ok: false, reason: "JSON.parse failed." };
   }
 
-  if (!isPlainObject(parsed)) return null;
+  if (!isPlainObject(parsed)) return { ok: false, reason: "Root must be a JSON object." };
   const when = validateCondition(parsed.when);
-  if (!when) return null;
+  if (!when) return { ok: false, reason: "Invalid 'when' condition AST." };
 
-  if (!hasConsistentFeatureWindows(when, originalRuleText)) {
-    return null;
-  }
+  const factErr = checkFactsValidity(when, originalRuleText);
+  if (factErr) return { ok: false, reason: factErr };
 
-  if (!isPlainObject(parsed.then)) return null;
+  if (!isPlainObject(parsed.then)) return { ok: false, reason: "Missing 'then' object." };
   const rawDecision = parsed.then.decision;
   const rawReason = parsed.then.reason;
-  if (typeof rawDecision !== "string" || !VALID_DECISIONS.has(rawDecision)) return null;
-  if (typeof rawReason !== "string" || !VALID_RULE_REASONS.has(rawReason)) return null;
+  if (typeof rawDecision !== "string" || !VALID_DECISIONS.has(rawDecision)) {
+    return { ok: false, reason: `Invalid decision "${String(rawDecision)}".` };
+  }
+  if (typeof rawReason !== "string" || !VALID_RULE_REASONS.has(rawReason)) {
+    return { ok: false, reason: `Invalid reason "${String(rawReason)}".` };
+  }
 
   const decision = rawDecision as Decision;
   const reason = rawReason as RuleReason;
@@ -432,16 +447,15 @@ export function parseAndValidateCompiledRule(rawJsonText: string, originalRuleTe
     freeze = false;
   }
 
-  if (typeof parsed.stop !== "boolean") return null;
+  if (typeof parsed.stop !== "boolean") return { ok: false, reason: "Missing boolean 'stop'." };
   let stop = parsed.stop;
 
-  // Deterministic cross-check against fixed outcome phrases (§1.7)
   const hint = extractOutcomeHint(originalRuleText);
   if (hint.decision && hint.decision !== decision) {
-    return null; // Reject and retry with fallback model
+    return { ok: false, reason: `Decision mismatch: expected ${hint.decision}, got ${decision}.` };
   }
   if (hint.reason && hint.reason !== reason) {
-    return null;
+    return { ok: false, reason: `Reason mismatch: expected ${hint.reason}, got ${reason}.` };
   }
   if (hint.stop !== undefined && hint.stop !== stop) {
     stop = hint.stop;
@@ -451,10 +465,18 @@ export function parseAndValidateCompiledRule(rawJsonText: string, originalRuleTe
   }
 
   return {
-    when,
-    then: { decision, reason, freeze },
-    stop,
+    ok: true,
+    compiled: {
+      when,
+      then: { decision, reason, freeze },
+      stop,
+    },
   };
+}
+
+export function parseAndValidateCompiledRule(rawJsonText: string, originalRuleText: string): CompiledRuleBody | null {
+  const res = validateCompiledRuleDetailed(rawJsonText, originalRuleText);
+  return res.ok ? res.compiled : null;
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -571,20 +593,24 @@ export async function compileSingleRuleText(
 
   const deadline = Date.now() + budgetMs;
   let lastErr: unknown = new Error("Compilation failed");
+  let retryHint = "";
 
   for (let i = 0; i < attempts.length; i++) {
     const remaining = deadline - Date.now();
     if (remaining < 400) break;
-    // Give primary attempt ~3.2s max so fallback always has time within 8s grader limit
     const stepTimeout = i === 0 ? Math.min(3500, remaining) : Math.min(3000, remaining);
     const attempt = attempts[i];
+    const promptText = retryHint
+      ? `${ruleText}\n\n[CORRECTION REQUIRED FROM PREVIOUS ATTEMPT: ${retryHint}]`
+      : ruleText;
     try {
-      const rawOut = await attempt.run(ruleText, stepTimeout);
-      const validated = parseAndValidateCompiledRule(rawOut, ruleText);
-      if (validated) {
-        return { compiled: validated, model: attempt.label };
+      const rawOut = await attempt.run(promptText, stepTimeout);
+      const checked = validateCompiledRuleDetailed(rawOut, ruleText);
+      if (checked.ok) {
+        return { compiled: checked.compiled, model: attempt.label };
       }
-      lastErr = new Error(`Invalid compiled AST from ${attempt.label}: ${rawOut.slice(0, 200)}`);
+      retryHint = checked.reason;
+      lastErr = new Error(`Invalid compiled AST from ${attempt.label}: ${checked.reason}`);
     } catch (err) {
       lastErr = err;
     }
@@ -614,7 +640,7 @@ export async function compileRuleset(
   const uniqueTexts = new Map<string, string>(); // hash -> text
 
   for (const r of enabledRules) {
-    const h = sha256Hex("v2:" + r.text);
+    const h = sha256Hex("v3:" + r.text);
     hashByRuleId.set(r.id, h);
     uniqueTexts.set(h, r.text);
   }

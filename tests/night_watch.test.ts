@@ -769,6 +769,27 @@ describe("Operators, strict types, Bangla NFC, unknown facts, and compiler valid
       "If the number of different accounts among earlier transfers to the same payee in the 30 minutes before this event, including this event, is 3 or more, hold it as mule activity, and keep checking the rest.",
     );
     expect(badWin).toBeNull();
+
+    // Strict keyword-table guard rejects typoed f.* keyword while allowing explicit unknown.* facts
+    const badTypo = parseAndValidateCompiledRule(
+      JSON.stringify({
+        when: { fact: "f.cash_count_10m", op: "gte", value: 2 },
+        then: { decision: "HOLD", reason: "MULE_ACTIVITY", freeze: false },
+        stop: false,
+      }),
+      "If the number of earlier MFS cash-outs of the same account in the 10 minutes before this event is 2 or more, hold it as mule activity, and keep checking the rest.",
+    );
+    expect(badTypo).toBeNull();
+
+    const validUnknown = parseAndValidateCompiledRule(
+      JSON.stringify({
+        when: { fact: "unknown.risk_score", op: "gte", value: 80 },
+        then: { decision: "DECLINE", reason: "ACCOUNT_TAKEOVER", freeze: false },
+        stop: true,
+      }),
+      "If the customer's risk score is 80 or more, decline it as an account takeover, and don't check any further rules.",
+    );
+    expect(validUnknown).not.toBeNull();
   });
 
   it("handles 422 COMPILATION_FAILED on SESSION_START and RULES_UPDATE per Rule Language §1.8", async () => {
