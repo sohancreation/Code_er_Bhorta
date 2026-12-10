@@ -279,7 +279,7 @@ export function extractOutcomeHint(text: string): OutcomeHint {
     reason = reasonMatches[0];
   }
 
-  const freeze = /\bfreeze\s+the\s+account\b/.test(unquoted);
+  const freeze = /\bfreez(?:e|ing)\s+(?:the|their|this|that)\s+account\b/.test(unquoted);
 
   let stop: boolean | undefined;
   const hasStopTrue = /\b(?:don['’]t|do\s+not|dont)\s+check\s+any\s+further\s+rules\b/.test(unquoted);
@@ -342,13 +342,30 @@ function validateCondition(node: unknown, depth = 0): Condition | null {
   }
 
   if (op === "contains_any") {
-    if (!Array.isArray(val) || !val.every((x) => typeof x === "string")) return null;
+    if (
+      !Array.isArray(val) ||
+      !val.every(
+        (x) =>
+          x === null || typeof x === "string" || typeof x === "number" || typeof x === "boolean",
+      )
+    ) {
+      return null;
+    }
     leaf.value = val;
     return leaf;
   }
 
   if (op === "gt" || op === "gte" || op === "lt" || op === "lte") {
-    if (typeof val !== "number" || !Number.isFinite(val)) return null;
+    // Allow mismatched scalar types (e.g. "the string \"7000\"") so evaluator returns false per Rule Language §1.4
+    if (
+      val !== null &&
+      typeof val !== "string" &&
+      typeof val !== "number" &&
+      typeof val !== "boolean"
+    ) {
+      return null;
+    }
+    if (typeof val === "number" && !Number.isFinite(val)) return null;
     leaf.value = val;
     return leaf;
   }

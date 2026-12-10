@@ -1155,4 +1155,72 @@ describe("Priority tie-breaking, stop facts reporting, failed RULES_UPDATE, and 
     expect((r5.body as DecideResponse).decision).toBe("DECLINE");
     expect((r5.body as DecideResponse).matched_rules).toEqual(["R-SLOW"]);
   });
+
+  it("accepts type-mismatched gt/gte/contains_any ASTs and handles >32-bit integers", async () => {
+    const gteStr = parseAndValidateCompiledRule(
+      JSON.stringify({
+        when: { fact: "event.amount", op: "gte", value: "7000" },
+        then: { decision: "HOLD", reason: "CARD_TESTING", freeze: false },
+        stop: false,
+      }),
+      'If the amount is at least the string "7000", hold it as card testing, and keep checking the rest.',
+    );
+    expect(gteStr).not.toBeNull();
+    expect(gteStr!.when).toEqual({ fact: "event.amount", op: "gte", value: "7000" });
+
+    const containsNum = parseAndValidateCompiledRule(
+      JSON.stringify({
+        when: { fact: "event.memo", op: "contains_any", value: [123] },
+        then: { decision: "HOLD", reason: "NONE", freeze: false },
+        stop: false,
+      }),
+      "If the memo contains any of these, ignoring case: the number 123, hold it with no fraud reason, and keep checking the rest.",
+    );
+    expect(containsNum).not.toBeNull();
+
+    const store = new InMemorySessionStore();
+    const bigAmt = 3_000_000_000; // exceeds 32-bit signed integer max (2,147,483,647)
+    const compileOne = makeMockCompiler({
+      "r-type-mismatch": gteStr!,
+      "r-big-int": {
+        when: { fact: "event.amount", op: "gte", value: 2_500_000_000 },
+        then: { decision: "HOLD", reason: "ACCOUNT_TAKEOVER", freeze: false },
+        stop: false,
+      },
+    });
+    await handleDecide(
+      JSON.stringify(
+        makeStartEvent(
+          "S-BIG",
+          [
+            { id: "R-TM", priority: 10, enabled: true, text: "r-type-mismatch" },
+            { id: "R-BIG", priority: 20, enabled: true, text: "r-big-int" },
+          ],
+          { accounts: [{ account_id: "A-1", customer_id: "C-1", balance: 10_000_000_000 }] },
+        ),
+      ),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+    const res = await handleDecide(
+      JSON.stringify({
+        session_id: "S-BIG",
+        seq: 2,
+        type: "BILL_PAY",
+        ts: "2026-12-10T22:01:00+06:00",
+        received_at: "2026-12-10T22:01:00+06:00",
+        customer: makeCustomer({ avg_monthly_out: 1_000_000_000 }),
+        account_id: "A-1",
+        amount: bigAmt,
+        biller_category: "ELECTRICITY",
+      }),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+    expect(res.status).toBe(200);
+    const body = res.body as DecideResponse;
+    expect(body.decision).toBe("HOLD");
+    expect(body.matched_rules).toEqual(["R-BIG"]); // R-TM did NOT match because "7000" !== number
+    expect(body.balance_after).toBe(7_000_000_000);
+  });
 });

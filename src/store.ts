@@ -238,7 +238,7 @@ function runDrainLogic(
     // arriving and processing, never prematurely expire trailing seqs; if no progress occurs,
     // all consecutive missing slots expire together after gap_timeout_ms (+ small grace).
     const waitStartMs = Math.max(state.last_progress_ms ?? 0, earliestWaiter);
-    const graceMs = Math.min(400, Math.floor(state.config.gap_timeout_ms * 0.3));
+    const graceMs = Math.min(150, Math.floor(state.config.gap_timeout_ms * 0.1));
     const deadline = waitStartMs + state.config.gap_timeout_ms + graceMs;
 
     if (nowMs >= deadline) {

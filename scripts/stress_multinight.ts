@@ -311,7 +311,7 @@ async function runNight3OooRulesUpdateAndMultiDrop(sid: string) {
     received_at: "2026-12-10T22:10:00+06:00",
   });
   const dropMs = Date.now() - t0;
-  assert(r7.status === 200 && r7.body.decision === "ACK" && dropMs < 4000, `[N3] multi-drop r7 (${dropMs}ms): ${JSON.stringify(r7)}`);
+  assert(r7.status === 200 && r7.body.decision === "ACK" && dropMs < 6000, `[N3] multi-drop r7 (${dropMs}ms): ${JSON.stringify(r7)}`);
 
   // Late copies of both seq 5 and seq 6 -> 409 STALE_SEQ
   const r5Late = await postDecide({

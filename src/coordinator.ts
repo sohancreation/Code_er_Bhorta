@@ -178,7 +178,7 @@ export async function handleDecide(
   //    OR once gap_timeout_ms (+ grace) has elapsed without progress.
   let lastObservedNextSeq = pre.nextSeq ?? 1;
   let lastProgressAtMs = Date.now();
-  const gapGraceMs = Math.min(400, Math.floor(pre.gapTimeoutMs * 0.3));
+  const gapGraceMs = Math.min(150, Math.floor(pre.gapTimeoutMs * 0.1));
   const localGapThresholdMs = pre.gapTimeoutMs + gapGraceMs;
 
   let shouldAttemptDrain = seq === lastObservedNextSeq;
@@ -208,6 +208,13 @@ export async function handleDecide(
         return { status: 409, body: { error: "STALE_SEQ" } };
       }
 
+      if (drain.nextGapDeadlineMs !== null) {
+        lastProgressAtMs = Math.max(
+          lastProgressAtMs,
+          drain.nextGapDeadlineMs - localGapThresholdMs,
+        );
+      }
+
       shouldAttemptDrain = false;
       useBlockingLock = false;
     }
@@ -230,6 +237,13 @@ export async function handleDecide(
       }
     } else {
       await sleep(waitMs);
+    }
+
+    // If local gap threshold elapsed, drain directly without wasting an extra HTTP poll round trip
+    if (Date.now() - lastProgressAtMs >= localGapThresholdMs) {
+      shouldAttemptDrain = true;
+      useBlockingLock = false;
+      continue;
     }
 
     // Lightweight stateless HTTP poll for cross-isolate visibility
