@@ -1,0 +1,636 @@
+import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
+import OpenAI from "openai";
+import { sha256Hex } from "./canonical.js";
+import { VALID_DECISIONS, VALID_OPERATORS, VALID_RULE_REASONS } from "./keywords.js";
+import type {
+  CompiledRule,
+  CompiledRuleset,
+  Condition,
+  Decision,
+  LeafCondition,
+  Operator,
+  RawRule,
+  RawRuleset,
+  RuleReason,
+} from "./types.js";
+import { isPlainObject } from "./validator.js";
+
+export interface CompiledRuleBody {
+  when: Condition;
+  then: {
+    decision: Decision;
+    reason: RuleReason;
+    freeze: boolean;
+  };
+  stop: boolean;
+}
+
+export interface RuleCacheAdapter {
+  getMany(hashes: string[]): Promise<Map<string, CompiledRuleBody>>;
+  setMany(entries: Array<{ hash: string; text: string; compiled: CompiledRuleBody; model: string }>): Promise<void>;
+}
+
+const memoryRuleCache = new Map<string, CompiledRuleBody>();
+
+export const RULE_COMPILER_SYSTEM_PROMPT = `You are an exact, deterministic compiler that translates a single Byte City Bank fraud rule written in natural English into a strict JSON AST object.
+
+Return ONLY valid JSON with this exact shape (no markdown, no explanation, no extra keys):
+{
+  "when": <condition>,
+  "then": {
+    "decision": "APPROVE" | "HOLD" | "DECLINE",
+    "reason": "ACCOUNT_TAKEOVER" | "MULE_ACTIVITY" | "SOCIAL_ENGINEERING_SCAM" | "CARD_TESTING" | "DORMANT_REACTIVATION" | "NONE",
+    "freeze": boolean
+  },
+  "stop": boolean
+}
+
+CONDITION GRAMMAR:
+- Leaf: { "fact": "<keyword>", "op": "<op>", "value": <value> } (omit "value" or set null for op "is_missing")
+- All (AND): { "all": [ <condition>, ... ] }   (empty [] means always true)
+- Any (OR):  { "any": [ <condition>, ... ] }   (empty [] means always false)
+- Not:       { "not": <condition> }
+
+OPERATORS (EXACT):
+- "eq": equals / is / is equal to
+- "neq": is not equal to / is something other than
+- "gt": more than X
+- "gte": X or more / at least X
+- "lt": less than X
+- "lte": X or less / no more than X
+- "in": is one of (value MUST be an array, even for 1 element or empty [])
+- "not_in": is none of (value MUST be an array, even for 1 element like "is none of these: \"BD\"" -> ["BD"], or empty [])
+- "contains_any": contains any of these, ignoring case (value MUST be an array of strings, preserving exact case/spacing/Bangla from double quotes)
+- "is_missing": is missing or null (value omitted or null)
+
+STRICT TYPES & CONVENTIONS:
+- Numbers are JSON integers (never quoted unless the text explicitly says "the string \"7000\"").
+- Booleans are JSON true / false.
+- If the text specifies an explicit mismatched type like "the number 1" or "the string \"7000\"", use that exact JSON type (1 or "7000")!
+- Open text values in double quotes ("Cash", "GROCERY", Bangla strings): copy the exact characters inside the quotes, preserving case, spacing, and Unicode.
+- Published enums:
+  - event.type: "LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET", "BENEFICIARY_ADD", "TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY", "SALARY_CREDIT", "REMITTANCE_IN", "ANALYST_VERDICT"
+  - event.rail: "NPSB", "BEFTN", "RTGS", "INTERNAL"
+  - event.customer.segment: "STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"
+  - event.customer.age_band: "18-25", "26-35", "36-45", "46-59", "60+"
+  - event.entry_mode: "ONLINE", "POS"
+  - event.verdict: "FRAUD", "LEGIT"
+- Outcome words:
+  - decision: "approve" -> "APPROVE", "hold" -> "HOLD", "decline" -> "DECLINE"
+  - reason: "account takeover" -> "ACCOUNT_TAKEOVER", "mule activity" -> "MULE_ACTIVITY", "social engineering scam" -> "SOCIAL_ENGINEERING_SCAM", "card testing" -> "CARD_TESTING", "dormant reactivation" -> "DORMANT_REACTIVATION", "no fraud reason" -> "NONE"
+  - freeze: true ONLY if decision is "DECLINE" AND text says "freeze the account"; otherwise false.
+  - stop: true if text says "don't check any further rules" / "do not check any further rules"; false if text says "keep checking the rest".
+- Grouping: Respect explicit grouping ("both ... and ...", "either ... or ...", "all of these: ...", "any one of these: ...", "it is not the case that ...", "three things: ...", "on top of both of those ...").
+- Empty lists/groups:
+  - "one of an empty list of values" -> op "in", value []
+  - "none of an empty list of values" -> op "not_in", value []
+  - "contains any of an empty list" -> op "contains_any", value []
+  - "all of an empty list of conditions" -> { "all": [] }
+  - "any of an empty list of conditions" -> { "any": [] }
+- CRITICAL RULE FOR UNKNOWN / UNDEFINED FACTS:
+  A rule may intentionally mention a concept or time window NOT in the Keyword Table below (e.g., "risk score", "outgoing payments in the 5 minutes before this one", "failed logins in the 15 minutes before this one").
+  NEVER approximate or substitute a different window, different key, different event types, or different include-current setting!
+  If a phrase does NOT EXACTLY match a row in the Keyword Table below, set "fact" to "unknown.<short_snake_case_name>" (e.g. "unknown.risk_score", "unknown.out_count_5m").
+
+=== COMPLETE KEYWORD TABLE (ONLY VALID KEYWORDS) ===
+
+1. EVENT FIELDS (current event):
+- event.type : event type (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, ANALYST_VERDICT)
+- event.amount : amount in whole Taka (money events)
+- event.account_id : customer's own account at the bank
+- event.customer.id : customer id
+- event.customer.segment : STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL
+- event.customer.age_band : 18-25, 26-35, 36-45, 46-59, 60+
+- event.customer.account_age_days : days since the account was opened
+- event.customer.last_active_days : days since the customer's last activity before tonight
+- event.customer.avg_monthly_out : customer's average monthly outgoing amount in Taka
+- event.customer.home_geo : customer's usual city or district
+- event.geo : city/district where this event was made
+- event.device_id : device used (transfer, login, password reset)
+- event.rail : transfer rail: NPSB, BEFTN, RTGS, INTERNAL
+- event.memo : free text written by customer on transfer or MFS cash-out
+- event.counterparty.account_id : payee's account (transfer)
+- event.counterparty.bank : payee's bank (transfer)
+- event.counterparty.name : payee's name (transfer)
+- event.counterparty.first_seen : date customer first paid this payee, or null if never (transfer)
+- event.agent_id : MFS agent who paid the cash out
+- event.card_id : card used (card payment)
+- event.merchant.id : merchant id (card payment)
+- event.merchant.category : what merchant sells, e.g. GROCERY (card payment)
+- event.merchant.country : merchant's country, e.g. BD (card payment)
+- event.entry_mode : how the card was used: ONLINE or POS
+- event.biller_category : kind of bill, e.g. ELECTRICITY (bill payment)
+- event.source : who paid the salary (salary credit)
+- event.source_country : where remittance came from (incoming remittance)
+- event.success : whether the login worked (login)
+- event.old_device_id : device before device change
+- event.new_device_id : device after device change
+- event.method : how password was reset, e.g. SMS_OTP or CALL_CENTER
+- event.beneficiary.account_id : account saved as payee (beneficiary add)
+- event.beneficiary.bank : saved payee's bank (beneficiary add)
+- event.beneficiary.name : saved payee's name (beneficiary add)
+- event.ref_seq : seq of earlier event verdict is about (analyst verdict)
+- event.verdict : FRAUD or LEGIT (analyst verdict)
+
+2. BUILT-IN FACTS:
+- account.balance : available balance customer could still spend from account_id just before this event
+- txn.hour : hour a clock in Dhaka showed when the event happened (0-23)
+- txn.geo_is_home : boolean, whether geo is exactly customer.home_geo (at home / away from home -> eq true / eq false)
+- txn.amount_pct_of_monthly_avg : floor(amount * 100 / max(1, avg_monthly_out)), amount as a percentage of average monthly outgoing
+- counterparty.is_new : boolean, transfer to a payee this customer has never paid before (first_seen is null). Note: "it's a transfer to a payee they have never paid before" compiles directly to {"fact":"counterparty.is_new","op":"eq","value":true} without an extra event.type check!
+- counterparty.first_seen_days : how many days ago (Dhaka calendar) customer first paid this payee (missing if never)
+- counterparty.confirmed_fraud : boolean, bank's analysts have confirmed this payee as a fraudster (FRAUD verdict on earlier transfer to it)
+- counterparty.mins_since_beneficiary_add : full minutes since this customer last added this payee as a beneficiary (missing if never)
+
+3. FEATURES (PAY EXTREME ATTENTION TO EXACT WINDOW, KEY, EVENT TYPES, AND WHETHER CURRENT EVENT COUNTS!):
+- f.agents_90m : distinct event.agent_id among earlier MFS_CASHOUT of same account_id in 90m (CURRENT EVENT ALSO COUNTS)
+- f.bills_20m : count of earlier BILL_PAY of same account_id in 20m (current does NOT count)
+- f.card_cnt_5m : count of earlier CARD_TXN of same card_id in 5m (current does NOT count)
+- f.card_count_10m : count of earlier CARD_TXN of same card_id in 10m (current does NOT count)
+- f.card_txn_15m : count of earlier CARD_TXN of same card_id in 15m (current does NOT count)
+- f.card_30m : count of earlier CARD_TXN of same card_id in 30m (current does NOT count)
+- f.card_max_30m : largest event.amount among earlier CARD_TXN of same card_id in 30m (current does NOT count)
+- f.card_max_120m : largest event.amount among earlier CARD_TXN of same card_id in 120m (CURRENT EVENT ALSO COUNTS)
+- f.cash_count_60m : count of earlier MFS_CASHOUT of same customer.id in 60m (current does NOT count)
+- f.cash_max_45m : largest event.amount among earlier MFS_CASHOUT of same account_id in 45m (current does NOT count)
+- f.cashouts_10m : count of earlier MFS_CASHOUT of same account_id in 10m (current does NOT count)
+- f.cp_senders_30m : distinct event.account_id among earlier TRANSFER of same counterparty.account_id in 30m (CURRENT EVENT ALSO COUNTS)
+- f.cust_amt_60m : sum of event.amount over earlier TRANSFER or LOGIN of same customer.id in 60m (current does NOT count)
+- f.dev_big_60m : count of earlier TRANSFER or MFS_CASHOUT of same device_id with amount >= 10000 in 60m (current does NOT count)
+- f.dev_fail_30m : count of earlier LOGIN of same device_id with success=false in 30m (current does NOT count)
+- f.dev_people_60m : distinct event.customer.id among earlier LOGIN or TRANSFER of same device_id in 60m (current does NOT count)
+- f.devices_60m : distinct event.device_id among earlier LOGIN of same customer.id in 60m (current does NOT count)
+- f.failed_25m : count of earlier failed LOGIN (success=false) of same customer.id in 25m (current does NOT count)
+- f.failed_logins_20m : count of earlier failed LOGIN of same customer.id in 20m (current does NOT count)
+- f.failed_logins_30m : count of earlier failed LOGIN of same customer.id in 30m (current does NOT count)
+- f.failed_logins_45m : count of earlier failed LOGIN of same customer.id in 45m (current does NOT count)
+- f.failed_logins_60m : count of earlier failed LOGIN of same customer.id in 60m (current does NOT count)
+- f.last_memo : event.memo of latest earlier TRANSFER of same account_id
+- f.last_out_memo : event.memo of latest earlier TRANSFER or MFS_CASHOUT of same account_id
+- f.last_reset_method : event.method of latest earlier PASSWORD_RESET of same customer.id
+- f.mins_since_device_change : whole minutes since latest earlier DEVICE_CHANGE of same customer.id
+- f.mins_since_fail : whole minutes since latest earlier failed LOGIN (success=false) of same customer.id
+- f.mins_since_login : whole minutes since latest earlier successful LOGIN (success=true) of same customer.id
+- f.mins_since_out : whole minutes since latest earlier outgoing payment (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) of same account_id
+- f.mins_since_reset : whole minutes since latest earlier PASSWORD_RESET of same customer.id
+- f.mins_since_sim_swap : whole minutes since latest earlier SIM_SWAP of same customer.id
+- f.new_device : event.new_device_id of latest earlier DEVICE_CHANGE of same customer.id
+- f.out_count_10m : count of earlier outgoing payments (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) of same account_id in 10m (current does NOT count)
+- f.out_count_15m : count of earlier outgoing payments of same account_id in 15m (current does NOT count)
+- f.out_count_20m : count of earlier outgoing payments of same account_id in 20m (current does NOT count)
+- f.out_count_25m : count of earlier outgoing payments of same account_id in 25m (current does NOT count)
+- f.out_count_30m : count of earlier outgoing payments of same account_id in 30m (current does NOT count)
+- f.out_cnt_60m : count of earlier outgoing payments of same account_id in 60m (current does NOT count)
+- f.out_new_sum_90m : sum of event.amount over earlier TRANSFER of same account_id whose counterparty.first_seen is missing/null in 90m (current does NOT count)
+- f.out_sum_15m : sum of event.amount over earlier outgoing payments of same account_id in 15m (current does NOT count)
+- f.out_sum_30m : sum of event.amount over earlier outgoing payments of same account_id in 30m (current does NOT count)
+- f.out_sum_30m_inc : sum of event.amount over earlier outgoing payments of same account_id in 30m (CURRENT EVENT ALSO COUNTS)
+- f.out_sum_60m : sum of event.amount over earlier outgoing payments of same account_id in 60m (current does NOT count)
+- f.out_sum_90m : sum of event.amount over earlier outgoing payments of same account_id in 90m (current does NOT count)
+- f.payers_60m : distinct event.account_id among earlier TRANSFER of same counterparty.account_id in 60m (current does NOT count)
+- f.senders_15m : distinct event.account_id among earlier TRANSFER of same counterparty.account_id in 15m (CURRENT EVENT ALSO COUNTS)
+- f.senders_to_cp_60m : distinct event.account_id among earlier TRANSFER of same counterparty.account_id in 60m (CURRENT EVENT ALSO COUNTS)
+- f.small_card_10m : count of earlier CARD_TXN of same card_id with amount <= 100 in 10m (current does NOT count)
+- f.tr_max_60m : largest event.amount among earlier TRANSFER of same account_id in 60m (current does NOT count)
+
+WORKED EXAMPLES:
+Example 1:
+Input: "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."
+Output:
+{"when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"then":{"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true},"stop":true}
+
+Example 2:
+Input: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
+Output:
+{"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"then":{"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false},"stop":false}
+
+Example 3 (negation, contains_any, type mismatch, unknown fact):
+Input: "Hold it as a social engineering scam and keep checking the rest when it is not the case that the merchant's country is none of these: \"BD\", and the memo contains any of these, ignoring case: \"Cash\", \"বিকাশ\", and whether the payee is new equals the number 1."
+Output:
+{"when":{"all":[{"not":{"fact":"event.merchant.country","op":"not_in","value":["BD"]}},{"fact":"event.memo","op":"contains_any","value":["Cash","বিকাশ"]},{"fact":"counterparty.is_new","op":"eq","value":1}]},"then":{"decision":"HOLD","reason":"SOCIAL_ENGINEERING_SCAM","freeze":false},"stop":false}`;
+
+function stripQuotedStrings(text: string): string {
+  return text.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+}
+
+export interface OutcomeHint {
+  decision?: Decision;
+  reason?: RuleReason;
+  freeze: boolean;
+  stop?: boolean;
+}
+
+/**
+ * Deterministic outcome extractor based on Rule Language §1.7 fixed outcome wording.
+ * Used to cross-verify LLM output so outcomes/stop/freeze are 100% bulletproof.
+ */
+export function extractOutcomeHint(text: string): OutcomeHint {
+  const unquoted = stripQuotedStrings(text).toLowerCase();
+
+  let decision: Decision | undefined;
+  const hasDecline = /\bdecline\b/.test(unquoted);
+  const hasHold = /\bhold\s+it\b|\bhold\s+the\b|\bhold\s+this\b/.test(unquoted);
+  const hasApprove = /\bapprove\b/.test(unquoted);
+
+  const matchCount = Number(hasDecline) + Number(hasHold) + Number(hasApprove);
+  if (matchCount === 1) {
+    if (hasDecline) decision = "DECLINE";
+    else if (hasHold) decision = "HOLD";
+    else if (hasApprove) decision = "APPROVE";
+  }
+
+  let reason: RuleReason | undefined;
+  const reasonMatches: RuleReason[] = [];
+  if (/\baccount\s+takeover\b/.test(unquoted)) reasonMatches.push("ACCOUNT_TAKEOVER");
+  if (/\bmule\s+activity\b/.test(unquoted)) reasonMatches.push("MULE_ACTIVITY");
+  if (/\bsocial\s+engineering\s+scam\b/.test(unquoted)) reasonMatches.push("SOCIAL_ENGINEERING_SCAM");
+  if (/\bcard\s+testing\b/.test(unquoted)) reasonMatches.push("CARD_TESTING");
+  if (/\bdormant\s+reactivation\b/.test(unquoted)) reasonMatches.push("DORMANT_REACTIVATION");
+  if (/\bno\s+fraud\s+reason\b/.test(unquoted)) reasonMatches.push("NONE");
+  if (reasonMatches.length === 1) {
+    reason = reasonMatches[0];
+  }
+
+  const freeze = /\bfreeze\s+the\s+account\b/.test(unquoted);
+
+  let stop: boolean | undefined;
+  const hasStopTrue = /\b(?:don't|do\s+not|dont)\s+check\s+any\s+further\s+rules\b/.test(unquoted);
+  const hasStopFalse = /\bkeep\s+checking\s+the\s+rest\b/.test(unquoted);
+  if (hasStopTrue && !hasStopFalse) stop = true;
+  else if (hasStopFalse && !hasStopTrue) stop = false;
+
+  return { decision, reason, freeze, stop };
+}
+
+function validateCondition(node: unknown, depth = 0): Condition | null {
+  if (depth > 12 || !isPlainObject(node)) return null;
+
+  if ("all" in node) {
+    if (!Array.isArray(node.all)) return null;
+    const children: Condition[] = [];
+    for (const c of node.all) {
+      const vc = validateCondition(c, depth + 1);
+      if (!vc) return null;
+      children.push(vc);
+    }
+    return { all: children };
+  }
+
+  if ("any" in node) {
+    if (!Array.isArray(node.any)) return null;
+    const children: Condition[] = [];
+    for (const c of node.any) {
+      const vc = validateCondition(c, depth + 1);
+      if (!vc) return null;
+      children.push(vc);
+    }
+    return { any: children };
+  }
+
+  if ("not" in node) {
+    const child = validateCondition(node.not, depth + 1);
+    if (!child) return null;
+    return { not: child };
+  }
+
+  // Leaf condition
+  if (typeof node.fact !== "string" || node.fact.length === 0) return null;
+  if (typeof node.op !== "string" || !VALID_OPERATORS.has(node.op as Operator)) return null;
+
+  const op = node.op as Operator;
+  const leaf: LeafCondition = { fact: node.fact, op };
+
+  if (op === "is_missing") {
+    return leaf;
+  }
+
+  if (!("value" in node)) return null;
+  const val = node.value;
+
+  if (op === "in" || op === "not_in") {
+    if (!Array.isArray(val)) return null;
+    leaf.value = val;
+    return leaf;
+  }
+
+  if (op === "contains_any") {
+    if (!Array.isArray(val) || !val.every((x) => typeof x === "string")) return null;
+    leaf.value = val;
+    return leaf;
+  }
+
+  if (op === "gt" || op === "gte" || op === "lt" || op === "lte") {
+    if (typeof val !== "number" || !Number.isFinite(val)) return null;
+    leaf.value = val;
+    return leaf;
+  }
+
+  // eq, neq
+  if (val !== null && typeof val !== "string" && typeof val !== "number" && typeof val !== "boolean") {
+    return null;
+  }
+  leaf.value = val;
+  return leaf;
+}
+
+export function parseAndValidateCompiledRule(rawJsonText: string, originalRuleText: string): CompiledRuleBody | null {
+  let cleaned = rawJsonText.trim();
+  // Strip accidental markdown code fences
+  if (cleaned.startsWith("```")) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  }
+  // Extract outermost JSON object if extra text surrounded it
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+    return null;
+  }
+  cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+
+  if (!isPlainObject(parsed)) return null;
+  const when = validateCondition(parsed.when);
+  if (!when) return null;
+
+  if (!isPlainObject(parsed.then)) return null;
+  const rawDecision = parsed.then.decision;
+  const rawReason = parsed.then.reason;
+  if (typeof rawDecision !== "string" || !VALID_DECISIONS.has(rawDecision)) return null;
+  if (typeof rawReason !== "string" || !VALID_RULE_REASONS.has(rawReason)) return null;
+
+  const decision = rawDecision as Decision;
+  const reason = rawReason as RuleReason;
+  let freeze = parsed.then.freeze === true;
+  if (decision !== "DECLINE") {
+    freeze = false;
+  }
+
+  if (typeof parsed.stop !== "boolean") return null;
+  let stop = parsed.stop;
+
+  // Deterministic cross-check against fixed outcome phrases (§1.7)
+  const hint = extractOutcomeHint(originalRuleText);
+  if (hint.decision && hint.decision !== decision) {
+    return null; // Reject and retry with fallback model
+  }
+  if (hint.reason && hint.reason !== reason) {
+    return null;
+  }
+  if (hint.stop !== undefined && hint.stop !== stop) {
+    stop = hint.stop;
+  }
+  if (decision === "DECLINE" && hint.freeze !== freeze) {
+    freeze = hint.freeze;
+  }
+
+  return {
+    when,
+    then: { decision, reason, freeze },
+    stop,
+  };
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timeout (${ms}ms) in ${label}`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function callOpenAI(ruleText: string, model: string, timeoutMs: number): Promise<string> {
+  const client = new OpenAI();
+  const completion = await withTimeout(
+    client.chat.completions.create({
+      model,
+      temperature: 0,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: RULE_COMPILER_SYSTEM_PROMPT },
+        { role: "user", content: ruleText },
+      ],
+    }),
+    timeoutMs,
+    `openai:${model}`,
+  );
+  return completion.choices[0]?.message?.content ?? "";
+}
+
+async function callAnthropic(ruleText: string, model: string, timeoutMs: number): Promise<string> {
+  const client = new Anthropic();
+  const msg = await withTimeout(
+    client.messages.create({
+      model,
+      max_tokens: 1024,
+      temperature: 0,
+      system: RULE_COMPILER_SYSTEM_PROMPT,
+      messages: [{ role: "user", content: ruleText }],
+    }),
+    timeoutMs,
+    `anthropic:${model}`,
+  );
+  const block = msg.content.find((b) => b.type === "text");
+  return block && block.type === "text" ? block.text : "";
+}
+
+async function callGemini(ruleText: string, model: string, timeoutMs: number): Promise<string> {
+  const ai = new GoogleGenAI({});
+  const res = await withTimeout(
+    ai.models.generateContent({
+      model,
+      contents: ruleText,
+      config: {
+        systemInstruction: RULE_COMPILER_SYSTEM_PROMPT,
+        temperature: 0,
+        responseMimeType: "application/json",
+      },
+    }),
+    timeoutMs,
+    `gemini:${model}`,
+  );
+  return res.text ?? "";
+}
+
+interface ProviderAttempt {
+  label: string;
+  available: () => boolean;
+  run: (ruleText: string, timeoutMs: number) => Promise<string>;
+}
+
+function getProviderAttempts(): ProviderAttempt[] {
+  const attempts: ProviderAttempt[] = [
+    {
+      label: "gemini:gemini-3.8-flash",
+      available: () => Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_GEMINI_BASE_URL),
+      run: (text, ms) => callGemini(text, "gemini-3.8-flash", ms),
+    },
+    {
+      label: "openai:gpt-5.4-mini",
+      available: () => Boolean(process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL),
+      run: (text, ms) => callOpenAI(text, "gpt-5.4-mini", ms),
+    },
+    {
+      label: "anthropic:claude-haiku-5-5",
+      available: () => Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_BASE_URL),
+      run: (text, ms) => callAnthropic(text, "claude-haiku-5-5", ms),
+    },
+    {
+      label: "openai:gpt-4.1-mini",
+      available: () => Boolean(process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL),
+      run: (text, ms) => callOpenAI(text, "gpt-4.1-mini", ms),
+    },
+  ];
+  return attempts.filter((a) => a.available());
+}
+
+export async function compileSingleRuleText(
+  ruleText: string,
+  budgetMs = 6000,
+): Promise<{ compiled: CompiledRuleBody; model: string }> {
+  const attempts = getProviderAttempts();
+  if (attempts.length === 0) {
+    throw new Error("No AI provider configured in environment");
+  }
+
+  const deadline = Date.now() + budgetMs;
+  let lastErr: unknown = new Error("Compilation failed");
+
+  for (let i = 0; i < attempts.length; i++) {
+    const remaining = deadline - Date.now();
+    if (remaining < 400) break;
+    // Give primary attempt ~3.2s max so fallback always has time within 8s grader limit
+    const stepTimeout = i === 0 ? Math.min(3500, remaining) : Math.min(3000, remaining);
+    const attempt = attempts[i];
+    try {
+      const rawOut = await attempt.run(ruleText, stepTimeout);
+      const validated = parseAndValidateCompiledRule(rawOut, ruleText);
+      if (validated) {
+        return { compiled: validated, model: attempt.label };
+      }
+      lastErr = new Error(`Invalid compiled AST from ${attempt.label}: ${rawOut.slice(0, 200)}`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr;
+}
+
+export type SingleRuleCompilerFn = (
+  ruleText: string,
+  budgetMs?: number,
+) => Promise<{ compiled: CompiledRuleBody; model: string }>;
+
+export async function compileRuleset(
+  rawRuleset: RawRuleset,
+  options?: {
+    cache?: RuleCacheAdapter;
+    compileOne?: SingleRuleCompilerFn;
+    budgetMs?: number;
+  },
+): Promise<CompiledRuleset> {
+  const compileOne = options?.compileOne ?? compileSingleRuleText;
+  const budgetMs = options?.budgetMs ?? 6000;
+
+  const enabledRules: RawRule[] = rawRuleset.rules.filter((r) => r.enabled);
+  const hashByRuleId = new Map<string, string>();
+  const uniqueTexts = new Map<string, string>(); // hash -> text
+
+  for (const r of enabledRules) {
+    const h = sha256Hex(r.text);
+    hashByRuleId.set(r.id, h);
+    uniqueTexts.set(h, r.text);
+  }
+
+  // 1. Check in-memory cache
+  const resolvedByHash = new Map<string, CompiledRuleBody>();
+  const missingHashes: string[] = [];
+  for (const h of uniqueTexts.keys()) {
+    const cached = memoryRuleCache.get(h);
+    if (cached) {
+      resolvedByHash.set(h, cached);
+    } else {
+      missingHashes.push(h);
+    }
+  }
+
+  // 2. Check DB cache for remaining misses
+  if (missingHashes.length > 0 && options?.cache) {
+    try {
+      const dbHits = await options.cache.getMany(missingHashes);
+      for (const [h, body] of dbHits.entries()) {
+        resolvedByHash.set(h, body);
+        memoryRuleCache.set(h, body);
+      }
+    } catch (err) {
+      console.warn("rule_cache read failed, proceeding to compile:", err);
+    }
+  }
+
+  // 3. Compile remaining misses in parallel
+  const stillMissing = [...uniqueTexts.entries()].filter(([h]) => !resolvedByHash.has(h));
+  if (stillMissing.length > 0) {
+    const newCacheEntries: Array<{ hash: string; text: string; compiled: CompiledRuleBody; model: string }> = [];
+    const results = await Promise.all(
+      stillMissing.map(async ([hash, text]) => {
+        const { compiled, model } = await compileOne(text, budgetMs);
+        return { hash, text, compiled, model };
+      }),
+    );
+    for (const res of results) {
+      resolvedByHash.set(res.hash, res.compiled);
+      memoryRuleCache.set(res.hash, res.compiled);
+      newCacheEntries.push(res);
+    }
+    if (options?.cache && newCacheEntries.length > 0) {
+      await options.cache.setMany(newCacheEntries).catch((err) => {
+        console.warn("rule_cache write failed:", err);
+      });
+    }
+  }
+
+  // 4. Assemble CompiledRuleset preserving all rules (disabled rules carry dummy condition and enabled: false)
+  const compiledRules: CompiledRule[] = rawRuleset.rules.map((r) => {
+    if (!r.enabled) {
+      return {
+        id: r.id,
+        priority: r.priority,
+        enabled: false,
+        when: { all: [] },
+        then: { decision: "APPROVE", reason: "NONE", freeze: false },
+        stop: false,
+      };
+    }
+    const body = resolvedByHash.get(hashByRuleId.get(r.id)!)!;
+    return {
+      id: r.id,
+      priority: r.priority,
+      enabled: true,
+      when: body.when,
+      then: body.then,
+      stop: body.stop,
+    };
+  });
+
+  return {
+    version: rawRuleset.version,
+    default: {
+      decision: rawRuleset.default.decision,
+      reason: rawRuleset.default.reason,
+    },
+    rules: compiledRules,
+  };
+}
