@@ -1,24 +1,30 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  compileRuleset,
   extractOutcomeHint,
   parseAndValidateCompiledRule,
   type CompiledRuleBody,
   type SingleRuleCompilerFn,
 } from "../src/compiler.js";
-import { handleDecide } from "../src/coordinator.js";
+import { handleDecide, type HandleDecideOptions } from "../src/coordinator.js";
 import { InMemorySessionStore } from "../src/store.js";
 import type { DecideResponse, ErrorResponse } from "../src/types.js";
 
 // Deterministic mock compiler for local unit/integration tests (real LLM compiler tested separately live)
-function makeMockCompiler(table: Record<string, CompiledRuleBody>): SingleRuleCompilerFn {
-  return async (text: string) => {
+function makeMockCompiler(table: Record<string, CompiledRuleBody>): HandleDecideOptions["compileRulesetFn"] {
+  const fn: SingleRuleCompilerFn = async (text: string) => {
     const hit = table[text];
     if (!hit) {
       throw new Error(`No mock rule for text: ${text.slice(0, 80)}`);
     }
     return { compiled: hit, model: "mock" };
   };
+  return (rawRuleset, opts) => compileRuleset(rawRuleset, { ...opts, compileOne: fn });
+}
+
+function wrapSingleCompiler(fn: SingleRuleCompilerFn): HandleDecideOptions["compileRulesetFn"] {
+  return (rawRuleset, opts) => compileRuleset(rawRuleset, { ...opts, compileOne: fn });
 }
 
 const NIGHT_0_PATH = "e:\\Byte City\\_problem_pack\\problem_set\\Night_Watch_Night_0.json";
@@ -126,7 +132,7 @@ describe("Night 0 practice night (exact replay including OOO wave [4, 3])", () =
     // Send seq 1 and seq 2 sequentially
     for (const idx of [0, 1]) {
       const d = night0.deliveries[idx];
-      const res = await handleDecide(JSON.stringify(d.event), store, { compileOne });
+      const res = await handleDecide(JSON.stringify(d.event), store, { compileRulesetFn: compileOne });
       expect(res.status).toBe(d.status);
       expect(res.body).toEqual(d.body);
     }
@@ -134,9 +140,9 @@ describe("Night 0 practice night (exact replay including OOO wave [4, 3])", () =
     // Send OOO wave [4, 3]: seq 4 arrives first, seq 3 arrives 50ms later
     const d3 = night0.deliveries[2];
     const d4 = night0.deliveries[3];
-    const p4 = handleDecide(JSON.stringify(d4.event), store, { compileOne });
+    const p4 = handleDecide(JSON.stringify(d4.event), store, { compileRulesetFn: compileOne });
     await new Promise((r) => setTimeout(r, 50));
-    const p3 = handleDecide(JSON.stringify(d3.event), store, { compileOne });
+    const p3 = handleDecide(JSON.stringify(d3.event), store, { compileRulesetFn: compileOne });
     const [r4, r3] = await Promise.all([p4, p3]);
 
     expect(r3.status).toBe(d3.status);
@@ -147,7 +153,7 @@ describe("Night 0 practice night (exact replay including OOO wave [4, 3])", () =
     // Send seq 5, 6, 7 sequentially
     for (const idx of [4, 5, 6]) {
       const d = night0.deliveries[idx];
-      const res = await handleDecide(JSON.stringify(d.event), store, { compileOne });
+      const res = await handleDecide(JSON.stringify(d.event), store, { compileRulesetFn: compileOne });
       expect(res.status).toBe(d.status);
       const body = res.body as DecideResponse;
       expect(body.decision).toBe(d.body.decision);
@@ -170,17 +176,17 @@ describe("Validation (Dimension 8)", () => {
     const compileOne = makeMockCompiler({});
 
     // MALFORMED_JSON
-    expect(await handleDecide("{bad json", store, { compileOne })).toEqual({
+    expect(await handleDecide("{bad json", store, { compileRulesetFn: compileOne })).toEqual({
       status: 400,
       body: { error: "MALFORMED_JSON" },
     });
-    expect(await handleDecide("[1,2,3]", store, { compileOne })).toEqual({
+    expect(await handleDecide("[1,2,3]", store, { compileRulesetFn: compileOne })).toEqual({
       status: 400,
       body: { error: "MALFORMED_JSON" },
     });
 
     // MISSING_FIELD
-    expect(await handleDecide(JSON.stringify({ session_id: "S-1" }), store, { compileOne })).toEqual({
+    expect(await handleDecide(JSON.stringify({ session_id: "S-1" }), store, { compileRulesetFn: compileOne })).toEqual({
       status: 400,
       body: { error: "MISSING_FIELD" },
     });
@@ -196,7 +202,7 @@ describe("Validation (Dimension 8)", () => {
           received_at: "2026-12-10T22:00:00+06:00",
         }),
         store,
-        { compileOne },
+        { compileRulesetFn: compileOne },
       ),
     ).toEqual({ status: 400, body: { error: "UNKNOWN_TYPE" } });
 
@@ -211,12 +217,12 @@ describe("Validation (Dimension 8)", () => {
           received_at: "2026-12-10T22:05:00+06:00",
         }),
         store,
-        { compileOne },
+        { compileRulesetFn: compileOne },
       ),
     ).toEqual({ status: 400, body: { error: "UNKNOWN_SESSION" } });
 
     // Start valid session
-    const startRes = await handleDecide(JSON.stringify(makeStartEvent("S-VAL", [])), store, { compileOne });
+    const startRes = await handleDecide(JSON.stringify(makeStartEvent("S-VAL", [])), store, { compileRulesetFn: compileOne });
     expect(startRes.status).toBe(200);
 
     // INVALID_FIELD: non-positive amount on seq 2 (must NOT consume seq 2!)
@@ -233,7 +239,7 @@ describe("Validation (Dimension 8)", () => {
         biller_category: "ELECTRICITY",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(badAmount).toEqual({ status: 400, body: { error: "INVALID_FIELD" } });
 
@@ -247,7 +253,7 @@ describe("Validation (Dimension 8)", () => {
         received_at: "2026-12-10T22:01:00+06:00",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(badTs).toEqual({ status: 400, body: { error: "INVALID_FIELD" } });
 
@@ -268,7 +274,7 @@ describe("Validation (Dimension 8)", () => {
         counterparty: { account_id: "X-1", bank: "Bank", name: "Bob" },
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(missingFirstSeen).toEqual({ status: 400, body: { error: "MISSING_FIELD" } });
 
@@ -289,7 +295,7 @@ describe("Validation (Dimension 8)", () => {
         counterparty: { account_id: "A-999", bank: "Byte City Bank", name: "Ghost", first_seen: null },
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(unknownCp).toEqual({ status: 400, body: { error: "UNKNOWN_ACCOUNT" } });
 
@@ -308,7 +314,7 @@ describe("Validation (Dimension 8)", () => {
         extra_unlisted_field: "ignored safely",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(valid2.status).toBe(200);
     expect((valid2.body as DecideResponse).balance_after).toBe(99000);
@@ -343,7 +349,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         ),
       ),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // seq 2: INTERNAL transfer 10000 -> HELD (uses 1/1 capacity for hour 22)
@@ -363,7 +369,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         counterparty: { account_id: "A-2", bank: "Byte City", name: "Bob", first_seen: null },
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect((r2.body as DecideResponse).decision).toBe("HOLD");
     expect((r2.body as DecideResponse).balance_after).toBe(90000);
@@ -380,7 +386,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         verdict: "LEGIT",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect((r3.body as DecideResponse).decision).toBe("ACK");
 
@@ -401,7 +407,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         counterparty: { account_id: "X-BAD", bank: "Other", name: "Scammer", first_seen: null },
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     const b4 = r4.body as DecideResponse;
     expect(b4.decision).toBe("APPROVE");
@@ -421,7 +427,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         verdict: "FRAUD",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // seq 6: Transfer to X-BAD -> matched R-1 -> DECLINE + FREEZE!
@@ -441,7 +447,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         counterparty: { account_id: "X-BAD", bank: "Other", name: "Scammer", first_seen: "2026-12-10" },
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     const b6 = r6.body as DecideResponse;
     expect(b6.decision).toBe("DECLINE");
@@ -464,7 +470,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         source: "ACME",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect((r7.body as DecideResponse).decision).toBe("APPROVE");
     expect((r7.body as DecideResponse).balance_after).toBe(100000);
@@ -483,7 +489,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         biller_category: "ELECTRICITY",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect((r8.body as DecideResponse).decision).toBe("DECLINE");
     expect((r8.body as DecideResponse).reason_codes).toEqual(["ACCOUNT_FROZEN"]);
@@ -503,7 +509,7 @@ describe("Bank mechanics, ledger, holds, analyst verdicts, freeze, and capacity"
         biller_category: "GAS",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect((r9.body as DecideResponse).decision).toBe("HOLD");
     expect((r9.body as DecideResponse).balance_after).toBe(0);
@@ -522,7 +528,7 @@ describe("Concurrency (30-request rush hour), OOO drops, Idempotency & Isolation
         }),
       ),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // Fire 30 simultaneous requests of 1000 Taka each (seq 2..31) in shuffled arrival order!
@@ -544,7 +550,7 @@ describe("Concurrency (30-request rush hour), OOO drops, Idempotency & Isolation
             biller_category: "ELECTRICITY",
           }),
           store,
-          { compileOne },
+          { compileRulesetFn: compileOne },
         ),
       ),
     );
@@ -574,7 +580,7 @@ describe("Concurrency (30-request rush hour), OOO drops, Idempotency & Isolation
     await handleDecide(
       JSON.stringify(makeStartEvent("S-DROP", [], { gap_timeout_ms: 120 })),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // seq 2 is dropped! Send seq 3 -> waits 120ms, skips seq 2, processes seq 3
@@ -592,7 +598,7 @@ describe("Concurrency (30-request rush hour), OOO drops, Idempotency & Isolation
         biller_category: "WATER",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
     expect(r3.status).toBe(200);
@@ -612,7 +618,7 @@ describe("Concurrency (30-request rush hour), OOO drops, Idempotency & Isolation
         biller_category: "WATER",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(r2Late).toEqual({ status: 409, body: { error: "STALE_SEQ" } });
 
@@ -630,7 +636,7 @@ describe("Concurrency (30-request rush hour), OOO drops, Idempotency & Isolation
         biller_category: "WATER",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(r3Mismatch).toEqual({ status: 409, body: { error: "PAYLOAD_MISMATCH" } });
 
@@ -648,7 +654,7 @@ describe("Concurrency (30-request rush hour), OOO drops, Idempotency & Isolation
         session_id: "S-DROP",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
     expect(r3Dup).toEqual(r3);
   });
@@ -691,7 +697,7 @@ describe("Operators, strict types, Bangla NFC, unknown facts, and compiler valid
         ]),
       ),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     const res = await handleDecide(
@@ -711,7 +717,7 @@ describe("Operators, strict types, Bangla NFC, unknown facts, and compiler valid
         memo: "Urgent CASH out please",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     const b = res.body as DecideResponse;
@@ -767,7 +773,7 @@ describe("Operators, strict types, Bangla NFC, unknown facts, and compiler valid
         ]),
       ),
       store,
-      { compileOne: failCompiler },
+      { compileRulesetFn: wrapSingleCompiler(failCompiler) },
     );
     expect(s1).toEqual({ status: 422, body: { error: "COMPILATION_FAILED" } });
 
@@ -779,7 +785,7 @@ describe("Operators, strict types, Bangla NFC, unknown facts, and compiler valid
         ]),
       ),
       store,
-      { compileOne: failCompiler },
+      { compileRulesetFn: wrapSingleCompiler(failCompiler) },
     );
     expect(s1Dup).toEqual({ status: 422, body: { error: "COMPILATION_FAILED" } });
 
@@ -797,7 +803,7 @@ describe("Operators, strict types, Bangla NFC, unknown facts, and compiler valid
         biller_category: "GAS",
       }),
       store,
-      { compileOne: failCompiler },
+      { compileRulesetFn: wrapSingleCompiler(failCompiler) },
     );
     expect(s2.status).toBe(200);
     expect((s2.body as DecideResponse).decision).toBe("APPROVE");
@@ -835,7 +841,7 @@ describe("Feature edge cases (inclusive vs exclusive, last_memo null, count_dist
         makeStartEvent("S-FEAT", [{ id: "R-F", priority: 10, enabled: true, text: "all-feats" }]),
       ),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // seq 2: BENEFICIARY_ADD at 23:00:00
@@ -850,7 +856,7 @@ describe("Feature edge cases (inclusive vs exclusive, last_memo null, count_dist
         beneficiary: { account_id: "X-99", bank: "Bank", name: "Payee" },
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // seq 3: Earlier transfer from A-1 to X-99 WITH memo at 23:05:00
@@ -871,7 +877,7 @@ describe("Feature edge cases (inclusive vs exclusive, last_memo null, count_dist
         memo: "first memo",
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // seq 4: Latest earlier transfer from A-1 to X-OTHER WITHOUT memo (null) at 23:10:00
@@ -892,7 +898,7 @@ describe("Feature edge cases (inclusive vs exclusive, last_memo null, count_dist
         memo: null,
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // seq 5: Transfer from A-2 to X-99 at 23:12:00 (another sender to X-99!)
@@ -912,7 +918,7 @@ describe("Feature edge cases (inclusive vs exclusive, last_memo null, count_dist
         counterparty: { account_id: "X-99", bank: "Bank", name: "Payee", first_seen: null },
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     // seq 6: Current transfer from A-1 to X-99 at 23:15:59 (15 mins 59 secs since beneficiary add -> 15 mins rounded down!)
@@ -932,7 +938,7 @@ describe("Feature edge cases (inclusive vs exclusive, last_memo null, count_dist
         counterparty: { account_id: "X-99", bank: "Bank", name: "Payee", first_seen: "2026-12-05" },
       }),
       store,
-      { compileOne },
+      { compileRulesetFn: compileOne },
     );
 
     const b6 = r6.body as DecideResponse;
@@ -949,5 +955,172 @@ describe("Feature edge cases (inclusive vs exclusive, last_memo null, count_dist
       "f.senders_to_cp_60m": 2, // A-1 and A-2 (A-1 already counted, current A-1 is same distinct value)
       "f.last_memo": null, // seq 4 was latest TRANSFER of A-1 and had memo: null!
     });
+  });
+});
+
+describe("Priority tie-breaking, stop facts reporting, failed RULES_UPDATE, and slow compile guard", () => {
+  it("breaks priority ties by id code-point order and still reports all enabled rules' facts after stop:true", async () => {
+    const store = new InMemorySessionStore();
+    const compileOne = makeMockCompiler({
+      "r-10": {
+        when: { fact: "event.amount", op: "gte", value: 100 },
+        then: { decision: "HOLD", reason: "ACCOUNT_TAKEOVER", freeze: false },
+        stop: true,
+      },
+      "r-2": {
+        when: { fact: "f.bills_20m", op: "gte", value: 0 },
+        then: { decision: "DECLINE", reason: "MULE_ACTIVITY", freeze: true },
+        stop: false,
+      },
+    });
+
+    await handleDecide(
+      JSON.stringify(
+        makeStartEvent("S-TIE", [
+          // Same priority 10: "R-10" < "R-2" in ascending code-point order!
+          { id: "R-2", priority: 10, enabled: true, text: "r-2" },
+          { id: "R-10", priority: 10, enabled: true, text: "r-10" },
+        ]),
+      ),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+
+    const res = await handleDecide(
+      JSON.stringify({
+        session_id: "S-TIE",
+        seq: 2,
+        type: "BILL_PAY",
+        ts: "2026-12-10T22:05:00+06:00",
+        received_at: "2026-12-10T22:05:00+06:00",
+        customer: makeCustomer(),
+        account_id: "A-1",
+        amount: 500,
+        biller_category: "GAS",
+      }),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+    const b = res.body as DecideResponse;
+    // R-10 ran first and stopped, so R-2 did NOT match — yet R-2's feature f.bills_20m IS in facts!
+    expect(b.decision).toBe("HOLD");
+    expect(b.matched_rules).toEqual(["R-10"]);
+    expect(b.reason_codes).toEqual(["ACCOUNT_TAKEOVER"]);
+    expect(b.facts).toEqual({ "f.bills_20m": 0 });
+  });
+
+  it("keeps previous ruleset after failed RULES_UPDATE 422 and protects slow RULES_UPDATE from gap skip", async () => {
+    const store = new InMemorySessionStore();
+    const compileOne = wrapSingleCompiler(async (text) => {
+      if (text === "fail-me") throw new Error("cannot compile");
+      if (text === "slow-rule") {
+        await new Promise((r) => setTimeout(r, 200)); // > gap_timeout_ms (100ms)!
+        return {
+          compiled: {
+            when: { fact: "event.amount", op: "gte", value: 100 },
+            then: { decision: "DECLINE", reason: "CARD_TESTING", freeze: false },
+            stop: true,
+          },
+          model: "mock-slow",
+        };
+      }
+      return {
+        compiled: {
+          when: { fact: "event.amount", op: "gte", value: 100 },
+          then: { decision: "HOLD", reason: "MULE_ACTIVITY", freeze: false },
+          stop: false,
+        },
+        model: "mock",
+      };
+    });
+
+    await handleDecide(
+      JSON.stringify(
+        makeStartEvent(
+          "S-RU",
+          [{ id: "R-OLD", priority: 10, enabled: true, text: "old-rule" }],
+          { gap_timeout_ms: 100 },
+        ),
+      ),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+
+    // seq 2: failed RULES_UPDATE -> 422, takes its turn, keeps R-OLD active
+    const r2 = await handleDecide(
+      JSON.stringify({
+        session_id: "S-RU",
+        seq: 2,
+        type: "RULES_UPDATE",
+        ts: "2026-12-10T22:01:00+06:00",
+        received_at: "2026-12-10T22:01:00+06:00",
+        rules: {
+          version: "R-BAD",
+          default: { decision: "APPROVE", reason: "NONE" },
+          rules: [{ id: "R-BAD", priority: 10, enabled: true, text: "fail-me" }],
+        },
+      }),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+    expect(r2).toEqual({ status: 422, body: { error: "COMPILATION_FAILED" } });
+
+    // seq 3: still evaluated against R-OLD (HOLD!)
+    const r3 = await handleDecide(
+      JSON.stringify({
+        session_id: "S-RU",
+        seq: 3,
+        type: "BILL_PAY",
+        ts: "2026-12-10T22:02:00+06:00",
+        received_at: "2026-12-10T22:02:00+06:00",
+        customer: makeCustomer(),
+        account_id: "A-1",
+        amount: 200,
+        biller_category: "GAS",
+      }),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+    expect((r3.body as DecideResponse).decision).toBe("HOLD");
+    expect((r3.body as DecideResponse).matched_rules).toEqual(["R-OLD"]);
+
+    // seq 4 (slow RULES_UPDATE taking 200ms > gap_timeout_ms=100ms) + concurrent seq 5 arriving 20ms later!
+    const p4 = handleDecide(
+      JSON.stringify({
+        session_id: "S-RU",
+        seq: 4,
+        type: "RULES_UPDATE",
+        ts: "2026-12-10T22:03:00+06:00",
+        received_at: "2026-12-10T22:03:00+06:00",
+        rules: {
+          version: "R-SLOW",
+          default: { decision: "APPROVE", reason: "NONE" },
+          rules: [{ id: "R-SLOW", priority: 10, enabled: true, text: "slow-rule" }],
+        },
+      }),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const p5 = handleDecide(
+      JSON.stringify({
+        session_id: "S-RU",
+        seq: 5,
+        type: "BILL_PAY",
+        ts: "2026-12-10T22:04:00+06:00",
+        received_at: "2026-12-10T22:04:00+06:00",
+        customer: makeCustomer(),
+        account_id: "A-1",
+        amount: 200,
+        biller_category: "GAS",
+      }),
+      store,
+      { compileRulesetFn: compileOne },
+    );
+    const [r4, r5] = await Promise.all([p4, p5]);
+    expect(r4.status).toBe(200);
+    expect(r5.status).toBe(200);
+    expect((r5.body as DecideResponse).decision).toBe("DECLINE");
+    expect((r5.body as DecideResponse).matched_rules).toEqual(["R-SLOW"]);
   });
 });

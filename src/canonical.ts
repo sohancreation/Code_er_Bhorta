@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
@@ -16,10 +14,6 @@ export function canonicalJson(value: unknown): string {
     }
   }
   return "{" + parts.join(",") + "}";
-}
-
-export function sha256Hex(input: string): string {
-  return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
 export function compareCodePoints(a: string, b: string): number {

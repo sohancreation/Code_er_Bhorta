@@ -1,4 +1,5 @@
 import type { Config } from "@netlify/functions";
+import { compileRuleset } from "../../src/compiler.js";
 import { handleDecide } from "../../src/coordinator.js";
 import { PostgresSessionStore } from "../../src/store.js";
 
@@ -18,7 +19,9 @@ export default async (req: Request): Promise<Response> => {
 
   const rawBody = await req.text();
   try {
-    const result = await handleDecide(rawBody, getStore());
+    const result = await handleDecide(rawBody, getStore(), {
+      compileRulesetFn: compileRuleset,
+    });
     return Response.json(result.body, { status: result.status });
   } catch (err) {
     console.error("Unhandled error in /decide:", err);

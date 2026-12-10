@@ -1,5 +1,9 @@
-import { sha256Hex } from "./canonical.js";
+import { createHash } from "node:crypto";
 import { VALID_DECISIONS, VALID_OPERATORS, VALID_RULE_REASONS } from "./keywords.js";
+
+function sha256Hex(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
 import type {
   CompiledRule,
   CompiledRuleset,

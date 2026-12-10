@@ -1,14 +1,33 @@
 import { getDatabase } from "@netlify/database";
-import type { CompiledRuleBody, RuleCacheAdapter } from "./compiler.js";
 import { ACK_RESPONSE, applyEventToSession, createInitialSessionState } from "./engine.js";
 import type {
   BaseEvent,
   CompiledRuleset,
+  Condition,
   DecideResponse,
+  Decision,
   ErrorResponse,
+  RuleReason,
   SessionConfig,
   SessionState,
 } from "./types.js";
+
+export interface CompiledRuleBody {
+  when: Condition;
+  then: {
+    decision: Decision;
+    reason: RuleReason;
+    freeze: boolean;
+  };
+  stop: boolean;
+}
+
+export interface RuleCacheAdapter {
+  getMany(hashes: string[]): Promise<Map<string, CompiledRuleBody>>;
+  setMany(
+    entries: Array<{ hash: string; text: string; compiled: CompiledRuleBody; model: string }>,
+  ): Promise<void>;
+}
 
 export interface StoredResult {
   session_id: string;
@@ -200,7 +219,17 @@ export class PostgresSessionStore implements SessionStore {
   public ruleCache: RuleCacheAdapter;
 
   constructor(pool?: PgPoolLike) {
-    this.pool = pool ?? (getDatabase().pool as unknown as PgPoolLike);
+    if (pool) {
+      this.pool = pool;
+    } else {
+      const edgeEnv = (
+        globalThis as unknown as { Netlify?: { env?: { get(k: string): string | undefined } } }
+      ).Netlify?.env;
+      const connStr = edgeEnv?.get("NETLIFY_DB_URL");
+      this.pool = (
+        connStr ? getDatabase({ connectionString: connStr }).pool : getDatabase().pool
+      ) as unknown as PgPoolLike;
+    }
     this.ruleCache = {
       getMany: async (hashes: string[]) => {
         const out = new Map<string, CompiledRuleBody>();

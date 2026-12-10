@@ -1,7 +1,6 @@
 import { canonicalJson } from "./canonical.js";
-import { compileRuleset, type SingleRuleCompilerFn } from "./compiler.js";
 import { MONEY_TYPES } from "./keywords.js";
-import type { SessionStore } from "./store.js";
+import type { RuleCacheAdapter, SessionStore } from "./store.js";
 import type {
   CompiledRuleset,
   DecideResponse,
@@ -11,12 +10,17 @@ import type {
 } from "./types.js";
 import { validateEventPayload } from "./validator.js";
 
+export type RulesetCompilerFn = (
+  rawRuleset: RawRuleset,
+  options?: { cache?: RuleCacheAdapter; budgetMs?: number },
+) => Promise<CompiledRuleset>;
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export interface HandleDecideOptions {
-  compileOne?: SingleRuleCompilerFn;
+  compileRulesetFn?: RulesetCompilerFn;
   maxWaitMs?: number;
 }
 
@@ -65,9 +69,11 @@ export async function handleDecide(
     let compileFailed = false;
 
     try {
-      compiledRuleset = await compileRuleset(config.rules, {
+      if (!options?.compileRulesetFn) {
+        throw new Error("No ruleset compiler provided in this runtime");
+      }
+      compiledRuleset = await options.compileRulesetFn(config.rules, {
         cache: store.ruleCache,
-        compileOne: options?.compileOne,
         budgetMs: Math.max(2000, maxWaitMs - (Date.now() - startMs) - 500),
       });
     } catch (err) {
@@ -154,9 +160,11 @@ export async function handleDecide(
     let compiledRuleset: CompiledRuleset | null = null;
     let compileFailed = false;
     try {
-      compiledRuleset = await compileRuleset(rawRules, {
+      if (!options?.compileRulesetFn) {
+        throw new Error("No ruleset compiler provided in this runtime");
+      }
+      compiledRuleset = await options.compileRulesetFn(rawRules, {
         cache: store.ruleCache,
-        compileOne: options?.compileOne,
         budgetMs: Math.max(2000, maxWaitMs - (Date.now() - startMs) - 500),
       });
     } catch (err) {
