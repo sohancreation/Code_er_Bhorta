@@ -52,7 +52,7 @@ export function createInitialSessionState(
     confirmed_fraud_payees: [],
     ruleset: compiledRuleset,
     history: [],
-    missing_since_ms: {},
+    last_progress_ms: 0,
   };
 }
 

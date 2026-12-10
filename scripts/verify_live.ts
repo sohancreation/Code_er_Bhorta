@@ -3,6 +3,13 @@ import { readFileSync } from "node:fs";
 const BASE_URL = (process.argv[2] ?? "https://code-er-bhorta-nightwatch.netlify.app").replace(/\/$/, "");
 const NIGHT_0_PATH = process.argv[3];
 
+function canonical(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
+  const o = v as Record<string, unknown>;
+  return "{" + Object.keys(o).sort().map((k) => JSON.stringify(k) + ":" + canonical(o[k])).join(",") + "}";
+}
+
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
 }
@@ -72,8 +79,8 @@ async function testNight0Live() {
     assert(got.status === exp.status, `${label} status mismatch: got ${got.status} (${JSON.stringify(got.body)}), expected ${exp.status}`);
     for (const k of ["decision", "reason_codes", "matched_rules", "actions", "balance_after", "facts"]) {
       if (k in exp.body) {
-        const g = JSON.stringify(got.body[k]);
-        const e = JSON.stringify(exp.body[k]);
+        const g = canonical(got.body[k]);
+        const e = canonical(exp.body[k]);
         assert(g === e, `${label} field '${k}' mismatch:\n  got: ${g}\n  exp: ${e}`);
       }
     }

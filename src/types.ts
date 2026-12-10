@@ -202,7 +202,7 @@ export interface SessionState {
   confirmed_fraud_payees: string[];
   ruleset: CompiledRuleset;
   history: HistoryEvent[];
-  missing_since_ms: Record<string, number>;
+  last_progress_ms: number;
 }
 
 export interface ActionItem {

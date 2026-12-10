@@ -120,38 +120,30 @@ function runDrainLogic(
       });
       deleteInboxSeqs.push(row.seq);
       inboxMap.delete(nextSeq);
-      delete state.missing_since_ms[String(nextSeq)];
+      state.last_progress_ms = nowMs;
       nextSeq++;
       changed = true;
       continue;
     }
 
-    // nextSeq is missing while higher seq(s) are queued in inboxMap
-    let maxInboxSeq = nextSeq;
-    for (const s of inboxMap.keys()) {
-      if (s > maxInboxSeq) maxInboxSeq = s;
-    }
-
-    for (let k = nextSeq; k < maxInboxSeq; k++) {
-      if (!inboxMap.has(k) && state.missing_since_ms[String(k)] === undefined) {
-        let earliestWaiter = nowMs;
-        for (const [s, r] of inboxMap.entries()) {
-          if (s > k && r.arrived_at_ms < earliestWaiter) {
-            earliestWaiter = r.arrived_at_ms;
-          }
-        }
-        state.missing_since_ms[String(k)] = earliestWaiter;
-        changed = true;
+    // nextSeq is missing while higher seq(s) are queued in inboxMap.
+    // Find earliest arrival time among queued events above nextSeq.
+    let earliestWaiter = nowMs;
+    for (const [s, r] of inboxMap.entries()) {
+      if (s > nextSeq && r.arrived_at_ms < earliestWaiter) {
+        earliestWaiter = r.arrived_at_ms;
       }
     }
 
-    const missingSince = state.missing_since_ms[String(nextSeq)] ?? nowMs;
-    // Allow a small cold-start grace cushion (capped at 350ms, well inside 8s HTTP timeout & 4s late-copy gap)
+    // Progress-based wait start: while earlier events in a rush-hour burst are actively
+    // arriving and processing, never prematurely expire trailing seqs; if no progress occurs,
+    // all consecutive missing slots expire together after gap_timeout_ms (+ small cold-start grace).
+    const waitStartMs = Math.max(state.last_progress_ms ?? 0, earliestWaiter);
     const graceMs = Math.min(350, Math.floor(state.config.gap_timeout_ms * 0.25));
-    const deadline = missingSince + state.config.gap_timeout_ms + graceMs;
+    const deadline = waitStartMs + state.config.gap_timeout_ms + graceMs;
+
     if (nowMs >= deadline) {
-      // Gap timeout expired -> give up on nextSeq (it stays absent from event_results -> late copy gets 409 STALE_SEQ)
-      delete state.missing_since_ms[String(nextSeq)];
+      // Gap timeout expired -> give up on nextSeq (stays absent from event_results -> late copy gets 409 STALE_SEQ)
       nextSeq++;
       changed = true;
       continue;

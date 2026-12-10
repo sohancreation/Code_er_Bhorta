@@ -60,18 +60,19 @@ OPERATORS (EXACT):
 - "not_in": is none of (value MUST be an array, even for 1 element like "is none of these: \"BD\"" -> ["BD"], or empty [])
 - "contains_any": contains any of these, ignoring case (value MUST be an array of strings, preserving exact case/spacing/Bangla from double quotes)
 - "is_missing": is missing or null (value omitted or null)
+- CRITICAL NOT vs NEQ RULE: NEVER simplify {"not": {"fact": f, "op": "eq", "value": v}} into {"fact": f, "op": "neq", "value": v}! Under missing-fact semantics, "not(eq)" is TRUE when fact f is missing, whereas "neq" is FALSE when fact f is missing! Always emit {"not": ...} whenever the text says "it is not the case that ...", and ONLY emit "neq" when the text says "is not equal to" or "is something other than".
 
 STRICT TYPES & CONVENTIONS:
-- Numbers are JSON integers (never quoted unless the text explicitly says "the string \"7000\"").
+- Numbers are JSON integers (including negative integers like -5; never quoted unless the text explicitly says "the string \"7000\"").
 - Booleans are JSON true / false.
 - If the text specifies an explicit mismatched type like "the number 1" or "the string \"7000\"", use that exact JSON type (1 or "7000")!
 - Open text values in double quotes ("Cash", "GROCERY", Bangla strings): copy the exact characters inside the quotes, preserving case, spacing, and Unicode.
-- Published enums:
-  - event.type: "LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET", "BENEFICIARY_ADD", "TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY", "SALARY_CREDIT", "REMITTANCE_IN", "ANALYST_VERDICT"
+- Published enums (plain words map to exact enum strings):
+  - event.type: "LOGIN" (login), "DEVICE_CHANGE" (device change), "SIM_SWAP" (SIM swap), "PASSWORD_RESET" (password reset), "BENEFICIARY_ADD" (beneficiary add), "TRANSFER" (transfer), "MFS_CASHOUT" (MFS cash-out), "CARD_TXN" (card payment), "BILL_PAY" (bill payment), "SALARY_CREDIT" (salary credit), "REMITTANCE_IN" (incoming remittance), "ANALYST_VERDICT" (analyst verdict)
   - event.rail: "NPSB", "BEFTN", "RTGS", "INTERNAL"
   - event.customer.segment: "STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"
-  - event.customer.age_band: "18-25", "26-35", "36-45", "46-59", "60+"
-  - event.entry_mode: "ONLINE", "POS"
+  - event.customer.age_band: "18-25", "26-35", "36-45", "46-59", "60+" ("aged 60 or more" -> "60+")
+  - event.entry_mode: "ONLINE" (online), "POS" (point of sale / POS)
   - event.verdict: "FRAUD", "LEGIT"
 - Outcome words:
   - decision: "approve" -> "APPROVE", "hold" -> "HOLD", "decline" -> "DECLINE"
