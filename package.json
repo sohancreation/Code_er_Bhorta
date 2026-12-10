@@ -12,6 +12,7 @@
     "@google/genai": "^1.0.0",
     "@netlify/database": "latest",
     "@netlify/functions": "latest",
+    "@netlify/server": "^0.2.0",
     "openai": "^4.100.0"
   },
   "devDependencies": {

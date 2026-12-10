@@ -4,7 +4,9 @@
   publish = "public"
   command = "npm run typecheck"
 
-[functions]
-  directory = "netlify/functions"
-  node_bundler = "esbuild"
-  external_node_modules = ["openai", "@anthropic-ai/sdk", "@google/genai"]
+[server]
+  size = "small"
+
+[server.scale]
+  min = 0
+  max = 1
