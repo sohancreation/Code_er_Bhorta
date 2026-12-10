@@ -5,8 +5,8 @@ import {
   VALID_RAILS,
   VALID_SEGMENTS,
   VALID_VERDICTS,
-} from "./keywords.js";
-import type { BaseEvent, ErrorCode, EventType } from "./types.js";
+} from "./keywords.ts";
+import type { BaseEvent, ErrorCode, EventType } from "./types.ts";
 
 const TS_REGEX = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\+06:00$/;
 const DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;

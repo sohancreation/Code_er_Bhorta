@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { VALID_DECISIONS, VALID_OPERATORS, VALID_RULE_REASONS } from "./keywords.js";
+import { VALID_DECISIONS, VALID_OPERATORS, VALID_RULE_REASONS } from "./keywords.ts";
 
 function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
@@ -14,8 +14,8 @@ import type {
   RawRule,
   RawRuleset,
   RuleReason,
-} from "./types.js";
-import { isPlainObject } from "./validator.js";
+} from "./types.ts";
+import { isPlainObject } from "./validator.ts";
 
 export interface CompiledRuleBody {
   when: Condition;

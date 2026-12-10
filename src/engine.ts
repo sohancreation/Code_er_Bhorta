@@ -1,6 +1,6 @@
-import { evaluateRuleset } from "./evaluator.js";
-import { toHistoryEvent } from "./features.js";
-import { MONEY_IN_TYPES, MONEY_TYPES } from "./keywords.js";
+import { evaluateRuleset } from "./evaluator.ts";
+import { toHistoryEvent } from "./features.ts";
+import { MONEY_IN_TYPES, MONEY_TYPES } from "./keywords.ts";
 import type {
   ActionItem,
   BaseEvent,
@@ -11,7 +11,7 @@ import type {
   ReasonCode,
   SessionConfig,
   SessionState,
-} from "./types.js";
+} from "./types.ts";
 
 export const ACK_RESPONSE: DecideResponse = {
   decision: "ACK",

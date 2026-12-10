@@ -1,5 +1,5 @@
 import { getDatabase } from "@netlify/database";
-import { ACK_RESPONSE, applyEventToSession, createInitialSessionState } from "./engine.js";
+import { ACK_RESPONSE, applyEventToSession, createInitialSessionState } from "./engine.ts";
 import type {
   BaseEvent,
   CompiledRuleset,
@@ -10,7 +10,7 @@ import type {
   RuleReason,
   SessionConfig,
   SessionState,
-} from "./types.js";
+} from "./types.ts";
 
 export interface CompiledRuleBody {
   when: Condition;

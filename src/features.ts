@@ -5,9 +5,9 @@ import {
   type FeatureDef,
   type FeatureKeyKind,
   type FeatureValueField,
-} from "./keywords.js";
-import type { BaseEvent, HistoryEvent, SessionState } from "./types.js";
-import { parseTimestampSec } from "./validator.js";
+} from "./keywords.ts";
+import type { BaseEvent, HistoryEvent, SessionState } from "./types.ts";
+import { parseTimestampSec } from "./validator.ts";
 
 export type FactValue = string | number | boolean | null;
 

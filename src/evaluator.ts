@@ -1,6 +1,6 @@
-import { compareCodePoints } from "./canonical.js";
-import { resolveFact, toHistoryEvent, type FactValue } from "./features.js";
-import { ALL_GRADED_FACT_KEYWORDS } from "./keywords.js";
+import { compareCodePoints } from "./canonical.ts";
+import { resolveFact, toHistoryEvent, type FactValue } from "./features.ts";
+import { ALL_GRADED_FACT_KEYWORDS } from "./keywords.ts";
 import type {
   BaseEvent,
   CompiledRule,
@@ -10,7 +10,7 @@ import type {
   LeafCondition,
   RuleReason,
   SessionState,
-} from "./types.js";
+} from "./types.ts";
 
 const DECISION_SEVERITY: Record<Decision, number> = {
   APPROVE: 0,

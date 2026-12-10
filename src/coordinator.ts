@@ -1,14 +1,14 @@
-import { canonicalJson } from "./canonical.js";
-import { MONEY_TYPES } from "./keywords.js";
-import type { RuleCacheAdapter, SessionStore } from "./store.js";
+import { canonicalJson } from "./canonical.ts";
+import { MONEY_TYPES } from "./keywords.ts";
+import type { RuleCacheAdapter, SessionStore } from "./store.ts";
 import type {
   CompiledRuleset,
   DecideResponse,
   ErrorResponse,
   RawRuleset,
   SessionConfig,
-} from "./types.js";
-import { validateEventPayload } from "./validator.js";
+} from "./types.ts";
+import { validateEventPayload } from "./validator.ts";
 
 export type RulesetCompilerFn = (
   rawRuleset: RawRuleset,

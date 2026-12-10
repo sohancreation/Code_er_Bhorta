@@ -1,5 +1,5 @@
-import { handleDecide } from "../../src/coordinator.js";
-import { PostgresSessionStore } from "../../src/store.js";
+import { handleDecide } from "../../src/coordinator.ts";
+import { PostgresSessionStore } from "../../src/store.ts";
 
 interface EdgeContext {
   next(request?: Request): Promise<Response>;

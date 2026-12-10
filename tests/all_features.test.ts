@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { computeBuiltinFact, computeFeature, toHistoryEvent } from "../src/features.js";
-import { BUILTIN_FACT_KEYWORDS, FEATURE_DEFS } from "../src/keywords.js";
-import { createInitialSessionState } from "../src/engine.js";
-import type { BaseEvent, SessionState } from "../src/types.js";
+import { computeBuiltinFact, computeFeature, toHistoryEvent } from "../src/features.ts";
+import { BUILTIN_FACT_KEYWORDS, FEATURE_DEFS } from "../src/keywords.ts";
+import { createInitialSessionState } from "../src/engine.ts";
+import type { BaseEvent, SessionState } from "../src/types.ts";
 
 function baseSession(): SessionState {
   return createInitialSessionState(

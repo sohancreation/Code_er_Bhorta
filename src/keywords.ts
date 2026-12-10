@@ -1,4 +1,4 @@
-import type { EventType, Operator } from "./types.js";
+import type { EventType, Operator } from "./types.ts";
 
 export const VALID_EVENT_TYPES = new Set<EventType>([
   "SESSION_START",

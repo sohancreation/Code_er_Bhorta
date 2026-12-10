@@ -1,7 +1,7 @@
 import type { Config } from "@netlify/functions";
-import { compileRuleset } from "../../src/compiler.js";
-import { handleDecide } from "../../src/coordinator.js";
-import { PostgresSessionStore } from "../../src/store.js";
+import { compileRuleset } from "../../src/compiler.ts";
+import { handleDecide } from "../../src/coordinator.ts";
+import { PostgresSessionStore } from "../../src/store.ts";
 
 let storeInstance: PostgresSessionStore | null = null;
 

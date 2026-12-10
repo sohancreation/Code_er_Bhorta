@@ -6,10 +6,10 @@ import {
   parseAndValidateCompiledRule,
   type CompiledRuleBody,
   type SingleRuleCompilerFn,
-} from "../src/compiler.js";
-import { handleDecide, type HandleDecideOptions } from "../src/coordinator.js";
-import { InMemorySessionStore } from "../src/store.js";
-import type { DecideResponse, ErrorResponse } from "../src/types.js";
+} from "../src/compiler.ts";
+import { handleDecide, type HandleDecideOptions } from "../src/coordinator.ts";
+import { InMemorySessionStore } from "../src/store.ts";
+import type { DecideResponse, ErrorResponse } from "../src/types.ts";
 
 // Deterministic mock compiler for local unit/integration tests (real LLM compiler tested separately live)
 function makeMockCompiler(table: Record<string, CompiledRuleBody>): HandleDecideOptions["compileRulesetFn"] {
