@@ -36,8 +36,8 @@ This service implements **Night Watch**, Byte City Bank's real-time fraud decisi
 
 4. **Hybrid Edge + Serverless Concurrency, Out-of-Order & Idempotency Coordinator ([netlify/edge-functions/decide.ts](netlify/edge-functions/decide.ts), [netlify/functions/decide.mts](netlify/functions/decide.mts), [src/store.ts](src/store.ts), [src/coordinator.ts](src/coordinator.ts))**
    - **Hybrid Edge + Node 24 routing:** `POST /decide` is served at the network edge by a Deno-based **Netlify Edge Function** (0 ms cold start, high simultaneous concurrency for 30+ request rush hours). Only `SESSION_START` and `RULES_UPDATE` events (which invoke AI Gateway SDKs to compile spoken rules) pass through `context.next()` to the Node 24 **Netlify Function**. Both runtimes share the same ACID PostgreSQL database.
-   - **Cooperative inbox draining in PostgreSQL:** Uses per-session transactional advisory locks (`pg_advisory_xact_lock(hashtext(session_id))`) and lock-free `event_inbox` insertion so only the active `next_seq` waiter drains all contiguous queued events in one ACID transaction.
-   - **Progress-based gap timeout & compile guard:** Out-of-order events wait up to `config.gap_timeout_ms` using PostgreSQL's unified `clock_timestamp()` (zero cross-container clock skew). Actively compiling `RULES_UPDATE` events register in `event_inbox` before LLM invocation so they are never skipped prematurely; truly missing slots expire cleanly and late copies receive `409 STALE_SEQ`.
+   - **Cooperative inbox draining in PostgreSQL:** Uses single-CTE stateless HTTP `db.sql` precheck and lock-free `event_inbox` insertion, per-session transactional locks (`pg_advisory_xact_lock` on session creation and `SELECT ... FROM sessions FOR UPDATE` during draining), combined CTE batch writes, and a 0 ms in-isolate `LocalResultBus` wakeup so only the active `next_seq` waiter drains all contiguous queued events in one ACID transaction.
+   - **Progress-based gap timeout, single-leader drain & compile guard:** Out-of-order events wait up to `config.gap_timeout_ms` using PostgreSQL's unified `clock_timestamp()` (zero cross-container clock skew). Single-leader `min_inbox_seq` gap-drain election prevents trailing rush-hour waiters from stampeding database locks; actively compiling `RULES_UPDATE` events register in `event_inbox` before LLM invocation so they are never skipped prematurely; truly missing slots expire cleanly and late copies receive `409 STALE_SEQ`.
    - **Exact idempotency & isolation:** Every processed `seq` is stored with its canonical JSON payload in `event_results` for exact idempotent replay (including after `RULES_UPDATE` or `422 COMPILATION_FAILED`) and `409 PAYLOAD_MISMATCH` detection. All state is strictly isolated per `session_id`.
 
 ---
@@ -65,9 +65,17 @@ npm run typecheck
 ```
 
 ### Run Automated Unit & Integration Tests
-Covers exact Night 0 replay (including out-of-order wave `[4, 3]`), all 49 features & 8 built-in facts, 30-request concurrent rush hour, dropped events & `STALE_SEQ`, idempotency, validation, hold capacity, freeze, internal transfers, analyst verdicts, and `422 COMPILATION_FAILED`:
+Covers all 49 features & 8 built-in facts, 30-request concurrent rush hour, dropped events & `STALE_SEQ`, idempotency, validation, hold capacity, freeze, internal transfers, analyst verdicts, type mismatches, >32-bit integers, and `422 COMPILATION_FAILED` (pass `NIGHT_0_PATH` to also replay the official practice night):
 ```bash
 npm test
+# Optional: replay the practice night file if present locally
+NIGHT_0_PATH=/path/to/Night_Watch_Night_0.json npm test
+```
+
+### Run Locally with Netlify Dev
+```bash
+npx netlify dev
+# Service listens locally with GET /health and POST /decide
 ```
 
 ### Run Live End-to-End Verification Against a Deployed URL
@@ -82,13 +90,14 @@ npx tsx scripts/stress_multinight.ts https://code-er-bhorta-nightwatch.netlify.a
 
 ## Credits & Disclosures
 
-### Open-Source Libraries, SDKs & Services
+### Open-Source Libraries, Frameworks, SDKs & Services
+- **Runtime & Hosting:** [Node.js](https://nodejs.org/) 24, [Deno](https://deno.com/) (via Netlify Edge Functions), [Netlify Functions & Edge Functions](https://www.netlify.com/), [Netlify Database](https://docs.netlify.com/build/data-and-storage/netlify-database/) (managed PostgreSQL / Neon), [Netlify AI Gateway](https://docs.netlify.com/build/ai-gateway/overview/)
 - [`@netlify/functions`](https://www.npmjs.com/package/@netlify/functions) — Netlify Functions runtime & types
 - [`@netlify/database`](https://www.npmjs.com/package/@netlify/database) — Netlify managed PostgreSQL client & migrations
 - [`openai`](https://www.npmjs.com/package/openai) — Official OpenAI Node.js SDK (via Netlify AI Gateway)
 - [`@anthropic-ai/sdk`](https://www.npmjs.com/package/@anthropic-ai/sdk) — Official Anthropic Node.js SDK (via Netlify AI Gateway)
 - [`@google/genai`](https://www.npmjs.com/package/@google/genai) — Official Google GenAI SDK (via Netlify AI Gateway)
-- [`typescript`](https://www.npmjs.com/package/typescript), [`vitest`](https://www.npmjs.com/package/vitest), [`tsx`](https://www.npmjs.com/package/tsx) — Type checking, test runner, and TypeScript execution
+- [`typescript`](https://www.npmjs.com/package/typescript), [`@types/node`](https://www.npmjs.com/package/@types/node), [`vitest`](https://www.npmjs.com/package/vitest), [`tsx`](https://www.npmjs.com/package/tsx) — Type checking, Node type definitions, test runner, and TypeScript execution
 
 ### AI Models Used at Runtime (via Netlify AI Gateway)
 - `gpt-4.1` (primary rule compiler)

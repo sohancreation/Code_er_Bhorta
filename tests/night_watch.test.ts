@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   compileRuleset,
@@ -27,7 +27,7 @@ function wrapSingleCompiler(fn: SingleRuleCompilerFn): HandleDecideOptions["comp
   return (rawRuleset, opts) => compileRuleset(rawRuleset, { ...opts, compileOne: fn });
 }
 
-const NIGHT_0_PATH = "e:\\Byte City\\_problem_pack\\problem_set\\Night_Watch_Night_0.json";
+const NIGHT_0_PATH = process.env.NIGHT_0_PATH ?? "";
 
 const NIGHT_0_RULES: Record<string, CompiledRuleBody> = {
   "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules.":
@@ -121,7 +121,9 @@ function makeStartEvent(
 }
 
 describe("Night 0 practice night (exact replay including OOO wave [4, 3])", () => {
-  it("matches every single expected response field-for-field", async () => {
+  it.skipIf(!NIGHT_0_PATH || !existsSync(NIGHT_0_PATH))(
+    "matches every single expected response field-for-field",
+    async () => {
     const night0 = JSON.parse(readFileSync(NIGHT_0_PATH, "utf8")) as {
       deliveries: Array<{ wave: string; event: Record<string, unknown>; status: number; body: DecideResponse }>;
     };
@@ -167,7 +169,8 @@ describe("Night 0 practice night (exact replay including OOO wave [4, 3])", () =
         expect(body.explanation!.length).toBeGreaterThan(0);
       }
     }
-  });
+  },
+  );
 });
 
 describe("Validation (Dimension 8)", () => {
