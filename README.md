@@ -24,7 +24,7 @@ This service implements **Night Watch**, Byte City Bank's real-time fraud decisi
 
 2. **Hybrid Natural-Language Rule Compiler ([src/compiler.ts](src/compiler.ts))**
    - Translates spoken English rules from `SESSION_START` and `RULES_UPDATE` into strict JSON condition ASTs (`all`, `any`, `not`, and leaf comparisons) mapped strictly to the official 91-keyword table ([src/keywords.ts](src/keywords.ts)).
-   - Compiles all enabled rules in a ruleset **in parallel** outside database locks using **Netlify AI Gateway** with multi-provider automatic fallback (`openai:gpt-5.4-mini` → `anthropic:claude-haiku-5-5` → `openai:gpt-4.1-mini` → `gemini:gemini-3.8-flash` with thinking disabled).
+   - Compiles all enabled rules in a ruleset **in parallel** outside database locks using **Netlify AI Gateway** with multi-provider automatic fallback (`openai:gpt-4.1` → `anthropic:claude-sonnet-5-5` → `anthropic:claude-haiku-5-5` → `gemini:gemini-3.8-flash` with thinking disabled).
    - Two-layer rule cache (in-memory + PostgreSQL `rule_cache` table keyed by SHA-256 of rule text) eliminates redundant LLM calls.
    - Strict AST schema validation + deterministic outcome cross-checking against the desk's fixed outcome phrases (`approve`/`hold`/`decline`, fraud families, `freeze the account`, `don't check any further rules` vs `keep checking the rest`).
    - Unknown/undefined concepts or time windows are never approximated — they evaluate as missing facts and are excluded from `facts`.
@@ -91,8 +91,8 @@ npx tsx scripts/stress_multinight.ts https://code-er-bhorta-nightwatch.netlify.a
 - [`typescript`](https://www.npmjs.com/package/typescript), [`vitest`](https://www.npmjs.com/package/vitest), [`tsx`](https://www.npmjs.com/package/tsx) — Type checking, test runner, and TypeScript execution
 
 ### AI Models Used at Runtime (via Netlify AI Gateway)
-- `gpt-5.4-mini` (primary rule compiler)
-- `claude-haiku-5-5`, `gpt-4.1-mini`, `gemini-3.8-flash` (automatic fallbacks)
+- `gpt-4.1` (primary rule compiler)
+- `claude-sonnet-5-5`, `claude-haiku-5-5`, `gemini-3.8-flash` (automatic fallbacks)
 
 ### AI Coding Assistants Disclosure
 - **Google Antigravity (Gemini)** was used as an AI coding assistant during the round for architecture design, implementation, testing, debugging, and documentation. Every team member has reviewed and understands all submitted code.

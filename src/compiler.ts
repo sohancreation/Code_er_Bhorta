@@ -559,19 +559,19 @@ interface ProviderAttempt {
 function getProviderAttempts(): ProviderAttempt[] {
   const attempts: ProviderAttempt[] = [
     {
-      label: "openai:gpt-5.4-mini",
+      label: "openai:gpt-4.1",
       available: () => Boolean(process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL),
-      run: (text, ms) => callOpenAI(text, "gpt-5.4-mini", ms),
+      run: (text, ms) => callOpenAI(text, "gpt-4.1", ms),
+    },
+    {
+      label: "anthropic:claude-sonnet-5-5",
+      available: () => Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_BASE_URL),
+      run: (text, ms) => callAnthropic(text, "claude-sonnet-5-5", ms),
     },
     {
       label: "anthropic:claude-haiku-5-5",
       available: () => Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_BASE_URL),
       run: (text, ms) => callAnthropic(text, "claude-haiku-5-5", ms),
-    },
-    {
-      label: "openai:gpt-4.1-mini",
-      available: () => Boolean(process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL),
-      run: (text, ms) => callOpenAI(text, "gpt-4.1-mini", ms),
     },
     {
       label: "gemini:gemini-3.8-flash",
@@ -640,7 +640,7 @@ export async function compileRuleset(
   const uniqueTexts = new Map<string, string>(); // hash -> text
 
   for (const r of enabledRules) {
-    const h = sha256Hex("v3:" + r.text);
+    const h = sha256Hex("v4:" + r.text);
     hashByRuleId.set(r.id, h);
     uniqueTexts.set(h, r.text);
   }
