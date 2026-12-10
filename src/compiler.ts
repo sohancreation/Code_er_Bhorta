@@ -145,56 +145,76 @@ STRICT TYPES & CONVENTIONS:
 - counterparty.confirmed_fraud : boolean, bank's analysts have confirmed this payee as a fraudster (FRAUD verdict on earlier transfer to it)
 - counterparty.mins_since_beneficiary_add : full minutes since this customer last added this payee as a beneficiary (missing if never)
 
-3. FEATURES (PAY EXTREME ATTENTION TO EXACT WINDOW, KEY, EVENT TYPES, AND WHETHER CURRENT EVENT COUNTS!):
-- f.agents_90m : distinct event.agent_id among earlier MFS_CASHOUT of same account_id in 90m (CURRENT EVENT ALSO COUNTS)
-- f.bills_20m : count of earlier BILL_PAY of same account_id in 20m (current does NOT count)
-- f.card_cnt_5m : count of earlier CARD_TXN of same card_id in 5m (current does NOT count)
-- f.card_count_10m : count of earlier CARD_TXN of same card_id in 10m (current does NOT count)
-- f.card_txn_15m : count of earlier CARD_TXN of same card_id in 15m (current does NOT count)
-- f.card_30m : count of earlier CARD_TXN of same card_id in 30m (current does NOT count)
-- f.card_max_30m : largest event.amount among earlier CARD_TXN of same card_id in 30m (current does NOT count)
-- f.card_max_120m : largest event.amount among earlier CARD_TXN of same card_id in 120m (CURRENT EVENT ALSO COUNTS)
-- f.cash_count_60m : count of earlier MFS_CASHOUT of same customer.id in 60m (current does NOT count)
-- f.cash_max_45m : largest event.amount among earlier MFS_CASHOUT of same account_id in 45m (current does NOT count)
-- f.cashouts_10m : count of earlier MFS_CASHOUT of same account_id in 10m (current does NOT count)
-- f.cp_senders_30m : distinct event.account_id among earlier TRANSFER of same counterparty.account_id in 30m (CURRENT EVENT ALSO COUNTS)
-- f.cust_amt_60m : sum of event.amount over earlier TRANSFER or LOGIN of same customer.id in 60m (current does NOT count)
-- f.dev_big_60m : count of earlier TRANSFER or MFS_CASHOUT of same device_id with amount >= 10000 in 60m (current does NOT count)
-- f.dev_fail_30m : count of earlier LOGIN of same device_id with success=false in 30m (current does NOT count)
-- f.dev_people_60m : distinct event.customer.id among earlier LOGIN or TRANSFER of same device_id in 60m (current does NOT count)
-- f.devices_60m : distinct event.device_id among earlier LOGIN of same customer.id in 60m (current does NOT count)
-- f.failed_25m : count of earlier failed LOGIN (success=false) of same customer.id in 25m (current does NOT count)
-- f.failed_logins_20m : count of earlier failed LOGIN of same customer.id in 20m (current does NOT count)
-- f.failed_logins_30m : count of earlier failed LOGIN of same customer.id in 30m (current does NOT count)
-- f.failed_logins_45m : count of earlier failed LOGIN of same customer.id in 45m (current does NOT count)
-- f.failed_logins_60m : count of earlier failed LOGIN of same customer.id in 60m (current does NOT count)
-- f.last_memo : event.memo of latest earlier TRANSFER of same account_id
-- f.last_out_memo : event.memo of latest earlier TRANSFER or MFS_CASHOUT of same account_id
+3. FEATURES — GROUPED BY FAMILY (PAY EXTREME ATTENTION TO EXACT WINDOW NUMBER, KEY, EVENT TYPES, AND WHETHER CURRENT EVENT COUNTS! NEVER PICK A FEATURE WHOSE WINDOW NUMBER IS NOT LITERALLY IN THE RULE TEXT!):
+
+A) Distinct senders (event.account_id) among TRANSFERs to same payee (counterparty.account_id):
+- f.senders_15m       : 15m window, CURRENT EVENT ALSO COUNTS
+- f.cp_senders_30m    : 30m window, CURRENT EVENT ALSO COUNTS
+- f.senders_to_cp_60m : 60m window, CURRENT EVENT ALSO COUNTS
+- f.payers_60m        : 60m window, current does NOT count
+
+B) Outgoing payment counts (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) of same account_id (current does NOT count):
+- f.out_count_10m : 10m window
+- f.out_count_15m : 15m window
+- f.out_count_20m : 20m window
+- f.out_count_25m : 25m window
+- f.out_count_30m : 30m window
+- f.out_cnt_60m   : 60m window (NOTE: "cnt", NOT "count"!)
+
+C) Outgoing payment sums of event.amount (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) of same account_id:
+- f.out_sum_15m     : 15m window, current does NOT count
+- f.out_sum_30m     : 30m window, current does NOT count
+- f.out_sum_30m_inc : 30m window, CURRENT EVENT ALSO COUNTS
+- f.out_sum_60m     : 60m window, current does NOT count
+- f.out_sum_90m     : 90m window, current does NOT count
+
+D) Other transfer/bill/customer sums, counts & maxes (current does NOT count):
+- f.bills_20m       : count of BILL_PAY of same account_id in 20m
+- f.cust_amt_60m    : sum of event.amount over TRANSFER or LOGIN of same customer.id in 60m
+- f.out_new_sum_90m : sum of event.amount over TRANSFER of same account_id with counterparty.first_seen missing/null in 90m
+- f.tr_max_60m      : largest event.amount among TRANSFER of same account_id in 60m
+
+E) Card payment features (CARD_TXN of same card_id):
+- f.card_cnt_5m     : count in 5m, current does NOT count
+- f.card_count_10m  : count in 10m, current does NOT count
+- f.card_txn_15m    : count in 15m, current does NOT count
+- f.card_30m        : count in 30m, current does NOT count
+- f.small_card_10m  : count with event.amount <= 100 in 10m, current does NOT count
+- f.card_max_30m    : largest event.amount in 30m, current does NOT count
+- f.card_max_120m   : largest event.amount in 120m, CURRENT EVENT ALSO COUNTS
+
+F) MFS cash-out features (MFS_CASHOUT):
+- f.cashouts_10m    : count of same account_id in 10m, current does NOT count
+- f.cash_count_60m  : count of same customer.id in 60m, current does NOT count
+- f.cash_max_45m    : largest event.amount of same account_id in 45m, current does NOT count
+- f.agents_90m      : distinct event.agent_id of same account_id in 90m, CURRENT EVENT ALSO COUNTS
+
+G) Failed login counts of same customer.id (LOGIN with success=false, current does NOT count):
+- f.failed_logins_20m : 20m window
+- f.failed_25m        : 25m window (NOTE: "f.failed_25m"!)
+- f.failed_logins_30m : 30m window
+- f.failed_logins_45m : 45m window
+- f.failed_logins_60m : 60m window
+
+H) Device & multi-device features (current does NOT count):
+- f.dev_fail_30m   : count of failed LOGIN (success=false) of same device_id in 30m
+- f.dev_big_60m    : count of TRANSFER or MFS_CASHOUT of same device_id with amount >= 10000 in 60m
+- f.dev_people_60m : distinct event.customer.id among LOGIN or TRANSFER of same device_id in 60m
+- f.devices_60m    : distinct event.device_id among LOGIN of same customer.id in 60m
+
+I) Latest earlier values (no window; missing if none or field absent):
+- f.last_memo         : event.memo of latest earlier TRANSFER of same account_id
+- f.last_out_memo     : event.memo of latest earlier TRANSFER or MFS_CASHOUT of same account_id
 - f.last_reset_method : event.method of latest earlier PASSWORD_RESET of same customer.id
-- f.mins_since_device_change : whole minutes since latest earlier DEVICE_CHANGE of same customer.id
-- f.mins_since_fail : whole minutes since latest earlier failed LOGIN (success=false) of same customer.id
-- f.mins_since_login : whole minutes since latest earlier successful LOGIN (success=true) of same customer.id
-- f.mins_since_out : whole minutes since latest earlier outgoing payment (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) of same account_id
-- f.mins_since_reset : whole minutes since latest earlier PASSWORD_RESET of same customer.id
-- f.mins_since_sim_swap : whole minutes since latest earlier SIM_SWAP of same customer.id
-- f.new_device : event.new_device_id of latest earlier DEVICE_CHANGE of same customer.id
-- f.out_count_10m : count of earlier outgoing payments (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) of same account_id in 10m (current does NOT count)
-- f.out_count_15m : count of earlier outgoing payments of same account_id in 15m (current does NOT count)
-- f.out_count_20m : count of earlier outgoing payments of same account_id in 20m (current does NOT count)
-- f.out_count_25m : count of earlier outgoing payments of same account_id in 25m (current does NOT count)
-- f.out_count_30m : count of earlier outgoing payments of same account_id in 30m (current does NOT count)
-- f.out_cnt_60m : count of earlier outgoing payments of same account_id in 60m (current does NOT count)
-- f.out_new_sum_90m : sum of event.amount over earlier TRANSFER of same account_id whose counterparty.first_seen is missing/null in 90m (current does NOT count)
-- f.out_sum_15m : sum of event.amount over earlier outgoing payments of same account_id in 15m (current does NOT count)
-- f.out_sum_30m : sum of event.amount over earlier outgoing payments of same account_id in 30m (current does NOT count)
-- f.out_sum_30m_inc : sum of event.amount over earlier outgoing payments of same account_id in 30m (CURRENT EVENT ALSO COUNTS)
-- f.out_sum_60m : sum of event.amount over earlier outgoing payments of same account_id in 60m (current does NOT count)
-- f.out_sum_90m : sum of event.amount over earlier outgoing payments of same account_id in 90m (current does NOT count)
-- f.payers_60m : distinct event.account_id among earlier TRANSFER of same counterparty.account_id in 60m (current does NOT count)
-- f.senders_15m : distinct event.account_id among earlier TRANSFER of same counterparty.account_id in 15m (CURRENT EVENT ALSO COUNTS)
-- f.senders_to_cp_60m : distinct event.account_id among earlier TRANSFER of same counterparty.account_id in 60m (CURRENT EVENT ALSO COUNTS)
-- f.small_card_10m : count of earlier CARD_TXN of same card_id with amount <= 100 in 10m (current does NOT count)
-- f.tr_max_60m : largest event.amount among earlier TRANSFER of same account_id in 60m (current does NOT count)
+- f.new_device        : event.new_device_id of latest earlier DEVICE_CHANGE of same customer.id
+
+J) Minutes since latest earlier event (whole minutes rounded down; missing if none):
+- f.mins_since_device_change : DEVICE_CHANGE of same customer.id
+- f.mins_since_fail          : failed LOGIN (success=false) of same customer.id
+- f.mins_since_login         : successful LOGIN (success=true) of same customer.id
+- f.mins_since_out           : outgoing payment (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) of same account_id
+- f.mins_since_reset         : PASSWORD_RESET of same customer.id
+- f.mins_since_sim_swap      : SIM_SWAP of same customer.id
 
 WORKED EXAMPLES:
 Example 1:
@@ -336,6 +356,40 @@ function validateCondition(node: unknown, depth = 0): Condition | null {
   return leaf;
 }
 
+function collectLeafFacts(cond: Condition, out: string[]): void {
+  if ("all" in cond) {
+    for (const c of cond.all) collectLeafFacts(c, out);
+  } else if ("any" in cond) {
+    for (const c of cond.any) collectLeafFacts(c, out);
+  } else if ("not" in cond) {
+    collectLeafFacts(cond.not, out);
+  } else {
+    out.push(cond.fact);
+  }
+}
+
+/**
+ * Rule Language §1.7 guarantees numbers are always written in exact digits ("60", never "an hour").
+ * Therefore any windowed feature `f.*_<N>m` emitted by the LLM MUST have `\b<N>\b` present in
+ * the unquoted rule text. Rejecting mismatches prevents cross-window hallucinations (e.g., 60m vs 30m).
+ */
+function hasConsistentFeatureWindows(when: Condition, originalRuleText: string): boolean {
+  const unquoted = stripQuotedStrings(originalRuleText);
+  const facts: string[] = [];
+  collectLeafFacts(when, facts);
+  for (const fact of facts) {
+    if (!fact.startsWith("f.")) continue;
+    const m = /_(\d+)m(?:_inc)?$/.exec(fact);
+    if (!m) continue;
+    const win = m[1];
+    const re = new RegExp(`\\b${win}\\b`);
+    if (!re.test(unquoted)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function parseAndValidateCompiledRule(rawJsonText: string, originalRuleText: string): CompiledRuleBody | null {
   let cleaned = rawJsonText.trim();
   // Strip accidental markdown code fences
@@ -360,6 +414,10 @@ export function parseAndValidateCompiledRule(rawJsonText: string, originalRuleTe
   if (!isPlainObject(parsed)) return null;
   const when = validateCondition(parsed.when);
   if (!when) return null;
+
+  if (!hasConsistentFeatureWindows(when, originalRuleText)) {
+    return null;
+  }
 
   if (!isPlainObject(parsed.then)) return null;
   const rawDecision = parsed.then.decision;
@@ -556,7 +614,7 @@ export async function compileRuleset(
   const uniqueTexts = new Map<string, string>(); // hash -> text
 
   for (const r of enabledRules) {
-    const h = sha256Hex(r.text);
+    const h = sha256Hex("v2:" + r.text);
     hashByRuleId.set(r.id, h);
     uniqueTexts.set(h, r.text);
   }

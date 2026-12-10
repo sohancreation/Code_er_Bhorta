@@ -758,6 +758,17 @@ describe("Operators, strict types, Bangla NFC, unknown facts, and compiler valid
       then: { decision: "DECLINE", reason: "ACCOUNT_TAKEOVER", freeze: true },
       stop: true,
     });
+
+    // Window-number guard rejects hallucinated 60m feature when rule text says 30 minutes
+    const badWin = parseAndValidateCompiledRule(
+      JSON.stringify({
+        when: { fact: "f.senders_to_cp_60m", op: "gte", value: 3 },
+        then: { decision: "HOLD", reason: "MULE_ACTIVITY", freeze: false },
+        stop: false,
+      }),
+      "If the number of different accounts among earlier transfers to the same payee in the 30 minutes before this event, including this event, is 3 or more, hold it as mule activity, and keep checking the rest.",
+    );
+    expect(badWin).toBeNull();
   });
 
   it("handles 422 COMPILATION_FAILED on SESSION_START and RULES_UPDATE per Rule Language §1.8", async () => {
