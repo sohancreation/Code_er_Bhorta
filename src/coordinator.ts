@@ -178,7 +178,7 @@ export async function handleDecide(
   //    OR once gap_timeout_ms (+ grace) has elapsed without progress.
   let lastObservedNextSeq = pre.nextSeq ?? 1;
   let lastProgressAtMs = Date.now();
-  const gapGraceMs = Math.min(150, Math.floor(pre.gapTimeoutMs * 0.1));
+  const gapGraceMs = Math.min(250, Math.floor(pre.gapTimeoutMs * 0.2));
   const localGapThresholdMs = pre.gapTimeoutMs + gapGraceMs;
 
   let shouldAttemptDrain = seq === lastObservedNextSeq;
@@ -239,14 +239,7 @@ export async function handleDecide(
       await sleep(waitMs);
     }
 
-    // If local gap threshold elapsed, drain directly without wasting an extra HTTP poll round trip
-    if (Date.now() - lastProgressAtMs >= localGapThresholdMs) {
-      shouldAttemptDrain = true;
-      useBlockingLock = false;
-      continue;
-    }
-
-    // Lightweight stateless HTTP poll for cross-isolate visibility
+    // Always run cheap stateless HTTP poll first (sees completed results in 1 RTT without opening a WebSocket!)
     const poll = await store.pollSeqStatus(sessionId, seq);
     if (poll.result) {
       if (poll.result.payload_canonical !== payloadCanonical) {
@@ -275,9 +268,18 @@ export async function handleDecide(
       if (seq === poll.next_seq) {
         shouldAttemptDrain = true;
         useBlockingLock = true;
-      } else if (Date.now() - lastProgressAtMs >= localGapThresholdMs) {
-        shouldAttemptDrain = true;
-        useBlockingLock = false;
+      } else {
+        const waitedMs = Date.now() - lastProgressAtMs;
+        // Single-leader gap drain: ONLY the lowest queued seq drains on gap timeout,
+        // preventing 29 trailing rush-hour waiters from ever stampeding WebSocket connections!
+        const isGapLeader = poll.min_inbox_seq === null || poll.min_inbox_seq === seq;
+        if (
+          (waitedMs >= localGapThresholdMs && isGapLeader) ||
+          waitedMs >= localGapThresholdMs + 1200
+        ) {
+          shouldAttemptDrain = true;
+          useBlockingLock = isGapLeader;
+        }
       }
     }
   }

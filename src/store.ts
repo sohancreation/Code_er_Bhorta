@@ -59,6 +59,7 @@ export interface PrecheckEnqueueResult {
 export interface PollStatus {
   result: StoredResult | null;
   next_seq: number | null;
+  min_inbox_seq: number | null;
 }
 
 export interface DrainOutcome {
@@ -238,7 +239,7 @@ function runDrainLogic(
     // arriving and processing, never prematurely expire trailing seqs; if no progress occurs,
     // all consecutive missing slots expire together after gap_timeout_ms (+ small grace).
     const waitStartMs = Math.max(state.last_progress_ms ?? 0, earliestWaiter);
-    const graceMs = Math.min(150, Math.floor(state.config.gap_timeout_ms * 0.1));
+    const graceMs = Math.min(250, Math.floor(state.config.gap_timeout_ms * 0.2));
     const deadline = waitStartMs + state.config.gap_timeout_ms + graceMs;
 
     if (nowMs >= deadline) {
@@ -441,6 +442,7 @@ export class PostgresSessionStore implements SessionStore {
   async pollSeqStatus(sessionId: string, seq: number): Promise<PollStatus> {
     const rows = await this.db.sql<{
       next_seq: number | null;
+      min_inbox_seq: number | null;
       r_seq: number | null;
       payload_canonical: string | null;
       http_status: number | null;
@@ -448,6 +450,7 @@ export class PostgresSessionStore implements SessionStore {
     }>`
       SELECT
         s.next_seq AS next_seq,
+        (SELECT MIN(i.seq) FROM event_inbox i WHERE i.session_id = p.sid AND i.seq >= s.next_seq) AS min_inbox_seq,
         r.seq AS r_seq,
         r.payload_canonical AS payload_canonical,
         r.http_status AS http_status,
@@ -459,6 +462,7 @@ export class PostgresSessionStore implements SessionStore {
     const row = rows[0];
     return {
       next_seq: row?.next_seq ?? null,
+      min_inbox_seq: row?.min_inbox_seq ?? null,
       result:
         row && row.r_seq !== null
           ? {
@@ -795,8 +799,19 @@ export class InMemorySessionStore implements SessionStore {
 
   async pollSeqStatus(sessionId: string, seq: number): Promise<PollStatus> {
     const s = this.sessions.get(sessionId);
+    const nextSeq = s ? s.next_seq : null;
+    let minInboxSeq: number | null = null;
+    const map = this.inbox.get(sessionId);
+    if (map && nextSeq !== null) {
+      for (const k of map.keys()) {
+        if (k >= nextSeq && (minInboxSeq === null || k < minInboxSeq)) {
+          minInboxSeq = k;
+        }
+      }
+    }
     return {
-      next_seq: s ? s.next_seq : null,
+      next_seq: nextSeq,
+      min_inbox_seq: minInboxSeq,
       result: await this.getResult(sessionId, seq),
     };
   }
